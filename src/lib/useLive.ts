@@ -36,8 +36,12 @@ const DEFAULT_TABLE = 'https://donutsurge.com/games/chess?table=8f6cb5c23503';
 
 function initialRoom(): string {
   if (typeof window === 'undefined') return 'default';
-  const fromUrl = new URLSearchParams(window.location.search).get('room');
-  if (fromUrl) return normalizeRoom(fromUrl);
+  const params = new URLSearchParams(window.location.search);
+  const explicit = params.get('room');
+  if (explicit) return normalizeRoom(explicit);
+  // the extension button opens the app with ?from=<the game tab's url>
+  const from = params.get('from');
+  if (from) return roomFromUrl(from);
   return roomFromUrl(DEFAULT_TABLE);
 }
 
@@ -54,6 +58,9 @@ export function useLive(): UseLiveResult {
   const retryRef = useRef<number | null>(null);
   const attemptRef = useRef(0);
   const wantRef = useRef(false);
+  const bridgeOverrideRef = useRef('');
+  const roomRef = useRef(room);
+  roomRef.current = room;
 
   const [bridgeOverride, setBridgeOverrideState] = useState(() =>
     typeof window === 'undefined' ? '' : (window.localStorage.getItem(OVERRIDE_KEY) ?? '')
@@ -65,9 +72,23 @@ export function useLive(): UseLiveResult {
       : bridgeOverride ||
         localBridgeUrl({ protocol: window.location.protocol, hostname: window.location.hostname });
 
+  bridgeOverrideRef.current = bridgeAddress;
+
   const setBridgeOverride = useCallback((url: string) => {
     setBridgeOverrideState(url);
     if (typeof window !== 'undefined') window.localStorage.setItem(OVERRIDE_KEY, url);
+  }, []);
+
+  /**
+   * The reader on the game page waits for the app to introduce itself before it
+   * shows its panel and adopts this relay. Repeated on a timer because the
+   * reader may be injected after the app connected.
+   */
+  const greet = useCallback((socket: WebSocket) => {
+    if (socket.readyState !== WebSocket.OPEN) return;
+    socket.send(
+      JSON.stringify({ type: 'app-hello', room: roomRef.current, bridge: bridgeOverrideRef.current })
+    );
   }, []);
 
   const closeSocket = useCallback(() => {
@@ -113,6 +134,7 @@ export function useLive(): UseLiveResult {
         setStatus('connected');
         setOffline(false);
         socket.send(JSON.stringify({ type: 'hello', room: targetRoom }));
+        greet(socket);
       };
 
       socket.onmessage = (ev) => {
@@ -158,7 +180,7 @@ export function useLive(): UseLiveResult {
         setStatus('error');
       };
     },
-    [closeSocket, room, bridgeOverride]
+    [closeSocket, room, bridgeOverride, greet]
   );
 
   const disconnect = useCallback(() => {
@@ -196,6 +218,14 @@ export function useLive(): UseLiveResult {
       return next;
     });
   }, []);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const socket = socketRef.current;
+      if (socket) greet(socket);
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [greet]);
 
   useEffect(() => () => closeSocket(), [closeSocket]);
 

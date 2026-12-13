@@ -1109,3 +1109,16 @@ kbd {
   font-size: 12px;
   padding: 8px 6px;
 }
+
+.snippet code {
+  font-family: ui-monospace, Menlo, monospace;
+}
+
+.snippet .steps.tight code,
+.snippet p code {
+  background: #0a0f14;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0 4px;
+  font-size: 10.5px;
+}

@@ -3,10 +3,9 @@ import { Board, type Arrow } from './components/Board';
 import { Analyzer } from './components/Analyzer';
 import { EvalBar } from './components/EvalBar';
 import { parseFenPlacement, uciParts, squareLabel, glyphFor } from './lib/pieces';
-import { useEngine } from './lib/useEngine';
-import type { Level, SearchResult } from './engine/search';
-import { legalMoves, moveToSan, Position } from './engine/board';
-import { moveToUci, type Move } from './engine/types';
+import { useStockfish } from './lib/useStockfish';
+import type { Level, SearchResult } from './sf/uci';
+import { Chess } from 'chess.js';
 import { Guide } from './components/Guide';
 import { LivePanel } from './components/LivePanel';
 import { useLive } from './lib/useLive';
@@ -31,7 +30,7 @@ const LEVEL_LABEL: Record<Level, string> = {
 };
 
 export default function App() {
-  const engine = useEngine();
+  const engine = useStockfish();
   const live = useLive();
   const [watching, setWatching] = useState(false);
   const [liveRec, setLiveRec] = useState<{ san: string; score: number; line: string[] } | null>(null);
@@ -60,10 +59,14 @@ export default function App() {
   const [palette, setPalette] = useState(0);
   const [copied, setCopied] = useState(false);
   const [progressDepth, setProgressDepth] = useState(0);
+  const [liveEval, setLiveEval] = useState<{ score: number; mate: number | null } | null>(null);
   const requestSeq = useRef(0);
 
   useEffect(() => {
-    engine.onInfo((info) => setProgressDepth(info.depth));
+    engine.onInfo((info) => {
+      setProgressDepth(info.depth);
+      setLiveEval({ score: info.score, mate: info.mate });
+    });
   }, [engine]);
 
   const displayedFen = fens[viewPly] ?? START_FEN;
@@ -78,19 +81,22 @@ export default function App() {
 
   const legal = useMemo(() => {
     try {
-      return legalMoves(new Position(fen));
+      const game = new Chess(fen);
+      return game.moves({ verbose: true }).map((move) => ({
+        uci: `${move.from}${move.to}${move.promotion ?? ''}`,
+        san: move.san,
+      }));
     } catch {
-      return [] as Move[];
+      return [] as { uci: string; san: string }[];
     }
   }, [fen]);
 
   const legalByFrom = useMemo(() => {
     const map = new Map<number, string[]>();
-    for (const m of legal) {
-      const uci = moveToUci(m);
-      const from = uciParts(uci).from;
+    for (const entry of legal) {
+      const from = uciParts(entry.uci).from;
       const list = map.get(from) ?? [];
-      list.push(uci);
+      list.push(entry.uci);
       map.set(from, list);
     }
     return map;
@@ -127,12 +133,11 @@ export default function App() {
       setThinking(true);
       setProgressDepth(0);
       try {
-        const result = await engine.analyze({
-          fen: targetFen,
-          history: hist.map((h) => (typeof h === 'string' ? h : h.fen)),
+        void hist;
+        const result = await engine.analyze(targetFen, {
           depth: opts?.depth ?? depth,
           timeMs: opts?.timeMs ?? thinkMs,
-          topN: 3,
+          multipv: 3,
         });
         if (seq !== requestSeq.current) return;
         setAnalysis(result);
@@ -199,13 +204,7 @@ export default function App() {
     const seq = ++recommendSeq.current;
     const timer = window.setTimeout(async () => {
       try {
-        const result = await engine.analyze({
-          fen: fenToScore,
-          history: [fenToScore],
-          depth: Math.min(depth, 12),
-          timeMs: 700,
-          topN: 3,
-        });
+        const result = await engine.recommend(fenToScore, 700);
         if (seq !== recommendSeq.current) return;
         const best = result.lines[0];
         if (!best) return;
@@ -230,12 +229,20 @@ export default function App() {
 
   const applyMove = useCallback(
     (uci: string) => {
-      const pos = new Position(liveFen);
-      const move = legalMoves(pos).find((m) => moveToUci(m) === uci);
+      const game = new Chess(liveFen);
+      let move;
+      try {
+        move = game.move({
+          from: uci.slice(0, 2),
+          to: uci.slice(2, 4),
+          promotion: uci.length > 4 ? uci[4] : undefined,
+        });
+      } catch {
+        return;
+      }
       if (!move) return;
-      const san = moveToSan(pos, move);
-      pos.makeMove(move);
-      const nextFen = pos.toFen();
+      const san = move.san;
+      const nextFen = game.fen();
       const mover = liveFen.split(' ')[1] === 'b' ? 'b' : 'w';
       const entry: HistoryEntry = { san, uci, fen: nextFen, color: mover };
 
@@ -357,7 +364,7 @@ export default function App() {
     setThinking(true);
     (async () => {
       try {
-        const result = await engine.play(liveFen, level, fens);
+        const result = await engine.play(liveFen, level);
         if (cancelled) return;
         if (result.best) applyMove(result.best);
         else setAnalysis(result);
@@ -437,8 +444,8 @@ export default function App() {
 
   const loadFen = () => {
     try {
-      const pos = new Position(boardFenInput.trim());
-      setPosition(pos.toFen());
+      const game = new Chess(boardFenInput.trim());
+      setPosition(game.fen());
       setMode('analyze');
     } catch {
       alert('That FEN could not be read. Check the piece placement field.');
@@ -452,7 +459,10 @@ export default function App() {
           <span className="logo">♞</span>
           <div>
             <h1>Chess Coach</h1>
-            <p>Best-move analyzer &amp; practice bot</p>
+            <p>
+              Stockfish 10 WASM · best-move analyzer &amp; practice bot
+              {engine.failed ? ' · engine failed to start' : engine.ready ? '' : ' · loading…'}
+            </p>
           </div>
         </div>
         <nav className="tabs">
@@ -484,7 +494,11 @@ export default function App() {
       <main className="layout">
         <section className="board-column">
           <div className="board-row">
-            <EvalBar score={analysis?.score ?? null} mate={analysis?.mate ?? null} orientation={orientation} />
+            <EvalBar
+              score={thinking && liveEval ? liveEval.score : (analysis?.score ?? null)}
+              mate={thinking && liveEval ? liveEval.mate : (analysis?.mate ?? null)}
+              orientation={orientation}
+            />
             <div>
               <Board
                 fen={fen}

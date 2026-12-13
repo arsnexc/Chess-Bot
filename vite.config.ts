@@ -13,7 +13,7 @@ function readerSingleFile(): Plugin {
     apply: 'build',
     async closeBundle() {
       const { build } = await import('vite');
-      const { rename, readdir, rm } = await import('node:fs/promises');
+      const { rename, readdir, rm, mkdir, copyFile } = await import('node:fs/promises');
       await build({
         configFile: false,
         publicDir: false,
@@ -31,6 +31,14 @@ function readerSingleFile(): Plugin {
         },
       });
       await rename('dist-reader/reader.js', 'dist/reader.js');
+      // the unpacked extension lives alongside the reader it injects
+      await mkdir('dist/extension', { recursive: true });
+      await copyFile('dist/reader.js', 'dist/extension/reader.js');
+      await copyFile('public/manifest.json', 'dist/extension/manifest.json');
+      await copyFile('public/background.js', 'dist/extension/background.js');
+      for (const icon of ['icon-16.png', 'icon-48.png', 'icon-128.png']) {
+        await copyFile(`public/${icon}`, `dist/extension/${icon}`);
+      }
       const leftovers = await readdir('dist-reader');
       for (const file of leftovers) await rm(`dist-reader/${file}`, { recursive: true, force: true });
       await rm('dist-reader', { recursive: true, force: true });
@@ -39,6 +47,9 @@ function readerSingleFile(): Plugin {
 }
 
 export default defineConfig({
+  // relative asset URLs so the same build works at a domain root, in a
+  // subdirectory, or behind a preview proxy
+  base: './',
   plugins: [react(), readerSingleFile()],
   build: {
     rollupOptions: {

@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState } from 'react';
 import type { UseLiveResult } from '../lib/useLive';
 import { countPieces, fenToSquares, squaresToFen } from '../live/reader';
 import { readerBookmarklet, readerInjectionSnippet, READER_URL } from '../live/snippet';
+import { base64ToBytes, buildZip, downloadBytes } from '../live/zip';
+import { BACKGROUND_JS, ICONS, MANIFEST_JSON, READER_SOURCE } from '../generated/reader-assets';
 
 interface LivePanelProps {
   live: UseLiveResult;
@@ -33,7 +35,10 @@ export function LivePanel({ live, appOrigin, onUsePosition, recommendation, watc
   const [pasteFen, setPasteFen] = useState('');
   const [pasteTurn, setPasteTurn] = useState<'w' | 'b'>('w');
   const [bridgeInput, setBridgeInput] = useState(live.bridgeOverride);
-  const [snippetOpen, setSnippetOpen] = useState<'bookmarklet' | 'console' | 'file' | null>(null);
+  const [snippetOpen, setSnippetOpen] = useState<'bookmarklet' | 'console' | 'file' | 'extension' | null>(
+    null
+  );
+  const [extensionState, setExtensionState] = useState<'idle' | 'building' | 'ready' | 'failed'>('idle');
   const [copied, setCopied] = useState<string | null>(null);
   const [bookmarkHref, setBookmarkHref] = useState('');
 
@@ -69,6 +74,31 @@ export function LivePanel({ live, appOrigin, onUsePosition, recommendation, watc
     } catch {
       setCopied('bad-fen');
       setTimeout(() => setCopied(null), 1600);
+    }
+  };
+
+  /**
+   * Bundles the reader, manifest, service worker and icons into one zip the user
+   * unzips and loads with "Load unpacked". Files are fetched from the app itself,
+   * so a hosted copy works with no build step.
+   */
+  const downloadExtension = () => {
+    setExtensionState('building');
+    try {
+      const entries = [
+        { name: 'chess-coach-extension/manifest.json', data: MANIFEST_JSON },
+        { name: 'chess-coach-extension/background.js', data: BACKGROUND_JS },
+        { name: 'chess-coach-extension/reader.js', data: READER_SOURCE },
+        ...Object.entries(ICONS).map(([name, base64]) => ({
+          name: `chess-coach-extension/${name}`,
+          data: base64ToBytes(base64),
+        })),
+      ];
+      downloadBytes(buildZip(entries), 'chess-coach-extension.zip');
+      setExtensionState('ready');
+    } catch (err) {
+      console.error(err);
+      setExtensionState('failed');
     }
   };
 
@@ -193,6 +223,12 @@ export function LivePanel({ live, appOrigin, onUsePosition, recommendation, watc
         <button className="btn small" onClick={() => setSnippetOpen(snippetOpen === 'file' ? null : 'file')}>
           Script file
         </button>
+        <button
+          className="btn small"
+          onClick={() => setSnippetOpen(snippetOpen === 'extension' ? null : 'extension')}
+        >
+          Extension
+        </button>
       </div>
 
       {snippetOpen === 'console' && (
@@ -223,6 +259,46 @@ export function LivePanel({ live, appOrigin, onUsePosition, recommendation, watc
           <button className="btn small" onClick={() => copy(bookmarkHref, 'bookmarklet')}>
             {copied === 'bookmarklet' ? 'Copied' : 'Copy bookmarklet code'}
           </button>
+        </div>
+      )}
+
+      {snippetOpen === 'extension' && (
+        <div className="snippet">
+          <p className="tiny muted">
+            Install the reader once as a Chrome extension and it loads on its own for every game — no
+            pasting, nothing to remember. One-time setup:
+          </p>
+          <ol className="steps tight">
+            <li>Download the zip below and unzip it.</li>
+            <li>
+              Open <code>chrome://extensions</code>, switch on <strong>Developer mode</strong>, click{' '}
+              <strong>Load unpacked</strong> and choose that folder.
+            </li>
+            <li>
+              Open your game, then open this app in another tab. The reader connects automatically and
+              this panel goes live. On a hosted copy of the app, open the app from the extension button or
+              add <code>?from=&lt;game url&gt;</code> to its address.
+            </li>
+          </ol>
+          <button className="btn small primary" onClick={downloadExtension} disabled={extensionState === 'building'}>
+            {extensionState === 'building'
+              ? 'Building zip…'
+              : extensionState === 'ready'
+                ? 'Download again'
+                : 'Download extension (.zip)'}
+          </button>
+          {extensionState === 'ready' && (
+            <p className="tiny muted">
+              Unzip it, then load the unzipped folder with <strong>Load unpacked</strong>. If the download
+              did not start, fetch the files directly from <code>/extension/</code>.
+            </p>
+          )}
+          {extensionState === 'failed' && (
+            <p className="tiny neg">
+              Could not build the zip from this address. Load the folder from <code>/extension/</code> in
+              the deployed build instead.
+            </p>
+          )}
         </div>
       )}
 

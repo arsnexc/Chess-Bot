@@ -1,4 +1,4 @@
-import type { SearchResult } from '../engine/search';
+import type { SearchResult } from '../sf/uci';
 
 interface AnalyzerProps {
   result: SearchResult | null;
@@ -76,6 +76,7 @@ export function Analyzer({ result, thinking, history, onJump, currentPly, progre
             <span>depth {result?.depth}</span>
             <span>{result?.timeMs} ms</span>
             <span>{formatNodes(result?.nodes ?? 0)} nodes</span>
+            {result?.nps ? <span>{formatNodes(result.nps)} nps</span> : null}
           </div>
         </>
       ) : (

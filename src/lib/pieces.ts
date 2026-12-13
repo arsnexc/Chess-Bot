@@ -1,17 +1,3 @@
-import type { Position } from '../engine/board';
-import {
-  BISHOP,
-  KING,
-  KNIGHT,
-  PAWN,
-  QUEEN,
-  ROOK,
-  fromOf,
-  moveToUci,
-  toOf,
-  typeOf,
-  type Move,
-} from '../engine/types';
 
 export type PieceCode = number; // 0 empty, else (color<<3)|type
 
@@ -49,15 +35,6 @@ export function parseFenPlacement(fen: string): PieceCode[] {
 
 export const START_FEN = `${START_LAYOUT} w KQkq - 0 1`;
 
-export const PIECE_GLYPHS: Record<number, string> = {
-  [PAWN]: '♟',
-  [KNIGHT]: '♞',
-  [BISHOP]: '♝',
-  [ROOK]: '♜',
-  [QUEEN]: '♛',
-  [KING]: '♚',
-};
-
 /** Uses outline glyphs for white and filled ones for black. */
 export function glyphFor(code: PieceCode): string {
   const color = code >> 3;
@@ -68,7 +45,7 @@ export function glyphFor(code: PieceCode): string {
 }
 
 export function pieceName(code: PieceCode): string {
-  return ['', 'Pawn', 'Knight', 'Bishop', 'Rook', 'Queen', 'King'][typeOf(code)];
+  return ['', 'Pawn', 'Knight', 'Bishop', 'Rook', 'Queen', 'King'][code & 7];
 }
 
 export function squareLabel(sq: number): string {
@@ -86,10 +63,3 @@ export function uciParts(uci: string): { from: number; to: number; promo: number
 export function moveMatches(item: { from: string; to: string; promotion?: string }, uci: string): boolean {
   return `${item.from}${item.to}`.toLowerCase() === uci.slice(0, 4).toLowerCase();
 }
-
-export function moveKey(m: Move, pos?: Position): string {
-  if (!pos) return String(m);
-  return moveToUci(m) + ':' + fromOf(m) + '-' + toOf(m);
-}
-
-export { fromOf, toOf };

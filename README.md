@@ -1,12 +1,14 @@
 # Chess Coach
 
-A local chess engine plus a clean board UI that tells you **the best move to play**, shows
+A clean board UI driven by real **Stockfish** that tells you **the best move to play**, shows
 the runner-up candidate moves and keeps analyzing automatically after every move. It was
 built to be used alongside a live game on
 [DonutSurge chess](https://donutsurge.com/games/chess?table=8f6cb5c23503): you keep the
 position in sync, the coach tells you what to play.
 
-Everything runs in your browser. No account, no server, no network calls.
+Everything runs in your browser. No account, no server, no network calls. The engine is
+[Stockfish](https://stockfishchess.org/) compiled to WebAssembly and run in a Web Worker;
+legality, SAN and FEN handling come from [chess.js](https://github.com/jhlywa/chess.js).
 
 ## What you get
 
@@ -17,7 +19,9 @@ Everything runs in your browser. No account, no server, no network calls.
 - **Arrows on the board** - green for the best move, blue for the second, amber for the third.
 - **Auto analyzer** - a search is launched again after every move you enter (toggleable).
 - **Evaluation bar** next to the board, with mate scores shown as `M4` style values.
-- **Practice bot** - play a full game against the engine at Easy / Club / Strong / Maximum.
+- **Practice bot** - play a full game against Stockfish at Easy / Club / Strong / Maximum
+  (its own `Skill Level` option), so weaker levels blunder like a human instead of just
+  searching shallower.
 - **Set-up mode** - paint any position on the board (the usual way to mirror a live game), or
   paste a FEN. Analyse mode also accepts a FEN directly.
 - Move history you can click through, undo, board flip, copy FEN, keyboard shortcuts
@@ -70,9 +74,9 @@ Either way the app never touches your account or places moves for you.
 npm install
 npm run dev      # http://localhost:5173
 npm run build    # production bundle in dist/
-npm test           # perft + search correctness
-npm run test:tactics
-npm run test:reader # live board readers against DOM fixtures
+npm test            # rules/legality (chess.js) + FEN/SAN round trips
+npm run test:tactics # tactical suite run against the real Stockfish build
+npm run test:reader  # live board readers against DOM fixtures
 
 # dev with the relay running alongside the app
 npm run dev
@@ -87,34 +91,51 @@ through the `/bridge` proxy (`server/relay.mjs`). `npm run serve` serves the bui
 
 ## How the engine works
 
-Written from scratch in TypeScript (`src/engine`), no third-party chess code:
+This is not a home-grown engine. The heavy lifting is done by maintained libraries:
 
-| Piece | Location |
+| Piece | Source |
 | --- | --- |
-| Board, move generation, make/unmake, FEN, Zobrist hashing | `src/engine/board.ts` |
-| Evaluation: tapered material, piece-square tables, pawn structure, bishop pair, rook files | `src/engine/eval.ts` |
-| Search: iterative deepening, alpha-beta, TT, PVS, null-move, LMR, futility, quiescence | `src/engine/search.ts` |
-| Web Worker wrapper | `src/engine/worker.ts` |
-| Live board readers (chessground, square grids, text boards) | `src/live/reader.ts` |
-| Reader that runs on the game page | `src/live/reader-main.ts` |
+| Search + evaluation | [Stockfish 10 (Multi-Variant)](https://github.com/nmrugg/stockfish.js) WASM build, served from `public/engine/stockfish.js`, GPLv3 |
+| Legal moves, SAN, FEN, game-over detection | [chess.js](https://github.com/jhlywa/chess.js) 1.x |
+| UI | React + TypeScript + Vite |
+
+| Our code | Location |
+| --- | --- |
+| Typed UCI client (handshake, options, MultiPV parsing, `go`/`stop`) | `src/sf/uci.ts` |
+| Web Worker that owns the engine and exposes a JSON protocol | `src/sf/worker.ts` |
+| React hook, serialized request queue, streamed info | `src/lib/useStockfish.ts` |
+| Node shim so the test suite runs the same engine file | `src/sf/engine-node.ts` |
+| Live board readers (chessground, square grids, text boards) | `src/live/reader*.ts` |
 | Local WebSocket relay | `server/relay.mjs`, `server/bridge.mjs` |
 
-Correctness is checked with reference [perft](https://www.chessprogramming.org/Perft_Results)
-counts (start position to depth 4, Kiwipete to depth 3, and four other positions) and a small
-tactical suite of mate-in-one, fork and free-piece tests.
+The engine file is a static asset, not imported through the bundler: the page passes its
+absolute URL to the worker, which spawns Stockfish as a nested worker. Anything that serves
+`dist/` must therefore also serve `dist/engine/stockfish.js` (about 1.6 MB, cached by the
+browser after the first load).
 
-Strength: roughly 1900-2100 Elo at a couple of seconds per move on a normal laptop, around
-250k-1M nodes per second depending on the position. Use the **Depth** and **Think time** sliders
-to trade speed for accuracy.
+Two notes on this particular build:
+
+- It is single-threaded. Sending `setoption name Threads` makes it stop responding, even with
+  its own default value, so the client never sets it.
+- `Hash` caps at 16 MB and `Skill Level` runs 0-20; `MultiPV` gives the top-N lines the UI
+  shows. Requests are serialized by the hook, so a new position waits for the previous search
+  to emit `bestmove`.
+
+Correctness is checked by `npm test` (legal move counts, SAN, promotion, terminal positions,
+illegal input rejected) and `npm run test:tactics`, which runs seven tactical positions
+through the shipped engine file and expects the top move each time.
+
+Strength: full Stockfish, so analysis quality is limited only by think time. The UI defaults
+to a 2 s / depth-30 search for analysis and 6 s for the Maximum bot level.
 
 ### Level presets
 
-| Level | Depth | Think time | Play style |
+| Level | Skill Level | Depth | Think time |
 | --- | --- | --- | --- |
-| Easy | 2 | 0.2 s | picks among moves within 1.2 pawns of best |
-| Club | 4 | 0.5 s | small chance of a second-best move |
-| Strong | 8 | 1.5 s | near-perfect |
-| Maximum | unlimited | 6 s | plays the best move found |
+| Easy | 2 | 4 | 0.25 s |
+| Club | 8 | 8 | 0.8 s |
+| Strong | 15 | 14 | 1.8 s |
+| Maximum | 20 | 40 | 6 s |
 
 ## Layout
 
@@ -125,10 +146,20 @@ src/
   components/Analyzer.tsx  best move panel, move list, history
   components/EvalBar.tsx
   components/Guide.tsx  the DonutSurge workflow
-  lib/useEngine.ts      worker client
+  lib/useStockfish.ts   engine client hook
   lib/useLive.ts        relay client for live positions
   components/LivePanel.tsx  live mode UI and reader snippets
   live/                 board readers, reader entry point, relay helpers
   lib/pieces.ts         piece glyphs and helpers
-  engine/               the chess engine + tests
+  sf/                   UCI client, engine worker, engine tests
+public/engine/stockfish.js  the engine binary (GPLv3, ~1.6 MB)
 ```
+
+## Licence and credits
+
+- Engine: [Stockfish](https://stockfishchess.org/) via the
+  [`stockfish.js`](https://github.com/nmrugg/stockfish.js) WASM build, **GPLv3**. The unmodified
+  build and its `Copying.txt` ship in `public/engine/`, with attribution in
+  `public/engine/NOTICE.md`.
+- Move legality, SAN and FEN: [chess.js](https://github.com/jhlywa/chess.js), BSD-2-Clause.
+- UI: React (MIT), Vite (MIT), TypeScript (Apache-2.0).

@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { parseFenPlacement, glyphFor, squareLabel } from '../lib/pieces';
-import { Position, isAttacked } from '../engine/board';
+import { Chess } from 'chess.js';
 
 export interface Arrow {
   from: number;
@@ -51,9 +51,13 @@ export function Board({
   const checkSquare = useMemo(() => {
     if (editable) return null;
     try {
-      const pos = new Position(fen);
-      const king = pos.kingSq[pos.turn];
-      return isAttacked(pos, king, pos.turn ^ 1) ? king : null;
+      const game = new Chess(fen);
+      if (!game.inCheck()) return null;
+      const turn = game.turn();
+      const board = parseFenPlacement(fen);
+      const kingCode = (turn === 'w' ? 0 : 8) | 6; // colour << 3 | KING
+      for (let sq = 0; sq < 64; sq++) if (board[sq] === kingCode) return sq;
+      return null;
     } catch {
       return null;
     }
