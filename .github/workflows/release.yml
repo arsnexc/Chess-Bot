@@ -120,7 +120,16 @@ jobs:
           sed -e "s/__VERSION__/$VERSION/g" -e "s/__SHA__/${GITHUB_SHA:0:7}/g" \
             .github/release-notes.md > "$NOTES"
           cat "$NOTES"
-          gh release create "$TAG" out/* \
-            --title "Chess Coach $VERSION" \
-            --notes-file "$NOTES" \
-            $FLAGS
+          # re-running for a tag that already has a release (a re-tagged commit,
+          # or a fixed workflow) must update it instead of failing on "already
+          # exists"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG exists — refreshing notes and assets"
+            gh release edit "$TAG" --title "Chess Coach $VERSION" --notes-file "$NOTES" $FLAGS
+            gh release upload "$TAG" out/* --clobber
+          else
+            gh release create "$TAG" out/* \
+              --title "Chess Coach $VERSION" \
+              --notes-file "$NOTES" \
+              $FLAGS
+          fi
