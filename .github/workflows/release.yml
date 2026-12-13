@@ -57,6 +57,8 @@ jobs:
           npm test
           npm run test:tactics
           npm run test:reader
+          npm run test:app
+          npm run test:extension
 
       - name: Build
         run: npm run build
@@ -83,7 +85,7 @@ jobs:
           mkdir -p out
           tar -czf "out/chess-coach-${VERSION}.tar.gz" -C dist .
           cp dist/reader.js "out/chess-coach-reader-${VERSION}.js"
-          (cd dist/extension && zip -qr "../../out/chess-coach-extension-${VERSION}.zip" .)
+          cp dist/chess-coach-extension.zip "out/chess-coach-extension-${VERSION}.zip"
           ls -lh out
 
       - name: Verify the packaged extension loads
@@ -91,8 +93,13 @@ jobs:
           set -eu
           cd "$(mktemp -d)"
           unzip -q "$GITHUB_WORKSPACE/out/chess-coach-extension-${{ steps.version.outputs.version }}.zip"
-          node -e "const m=require('./manifest.json'); if(m.manifest_version!==3) throw new Error('bad manifest'); console.log('manifest ok', m.name, m.version)"
-          test -s reader.js && test -s background.js
+          node -e "const m=require('./chess-coach-extension/manifest.json'); if(m.manifest_version!==3) throw new Error('bad manifest'); console.log('manifest ok', m.name, m.version)"
+          for f in chess-coach-extension/content.js chess-coach-extension/engine/stockfish.js \
+                   chess-coach-extension/background.js chess-coach-extension/options.html; do
+            test -s "$f" || { echo "missing $f"; exit 1; }
+          done
+          node -e "const m=require('./chess-coach-extension/manifest.json'); const js=m.content_scripts[0].js; if(!js.includes('content.js')) throw new Error('content script not wired');"
+          echo "extension verified
 
       - name: Create the release
         env:

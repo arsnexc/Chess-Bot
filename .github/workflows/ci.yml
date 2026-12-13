@@ -40,13 +40,22 @@ jobs:
       - name: Build
         run: npm run build
 
+      - name: App boot suite (built bundle in jsdom)
+        run: npm run test:app
+
+      - name: Extension suite (fake game page + real Stockfish)
+        run: npm run test:extension
+
       - name: Sanity check the build output
         run: |
           set -eu
-          for f in dist/index.html dist/engine/stockfish.js dist/reader.js dist/extension/manifest.json; do
+          for f in dist/index.html dist/engine/stockfish.js dist/reader.js \
+                   dist/extension/manifest.json dist/extension/content.js \
+                   dist/extension/engine/stockfish.js dist/chess-coach-extension.zip; do
             test -s "$f" || { echo "missing $f"; exit 1; }
           done
           echo "engine: $(wc -c < dist/engine/stockfish.js) bytes"
+          echo "extension zip: $(wc -c < dist/chess-coach-extension.zip) bytes"
 
       - name: Upload build
         uses: actions/upload-artifact@v4

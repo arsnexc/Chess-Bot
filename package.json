@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "node scripts/dev.mjs",
-    "build": "node scripts/build-reader.mjs && tsc -b && vite build",
+    "build": "tsc -b && vite build && node scripts/build-reader.mjs && node scripts/build-extension.mjs",
     "preview": "vite preview --host 0.0.0.0 --port 4173",
     "test": "tsx src/sf/rules.test.ts",
     "test:tactics": "tsx src/sf/tactics.test.ts",
@@ -13,7 +13,10 @@
     "dev:relay": "node server/relay.mjs",
     "serve": "node server/bridge.mjs",
     "test:reader": "tsx src/live/reader.test.ts",
-    "build:reader": "node scripts/build-reader.mjs"
+    "build:reader": "node scripts/build-reader.mjs",
+    "build:extension": "node scripts/build-extension.mjs",
+    "test:extension": "tsx src/extension/extension.test.ts",
+    "test:app": "tsx src/lib/app.test.ts"
   },
   "dependencies": {
     "@types/ws": "^8.18.2",
@@ -23,6 +26,7 @@
     "ws": "^8.23.2"
   },
   "devDependencies": {
+    "@types/chrome": "^0.3.10",
     "@types/jsdom": "^30.0.0",
     "@types/node": "^26.6.12",
     "@types/react": "^18.3.12",

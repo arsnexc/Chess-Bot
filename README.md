@@ -28,7 +28,35 @@ legality, SAN and FEN handling come from [chess.js](https://github.com/jhlywa/ch
   (`←`/`→` history, `f` flip, `a` toggle auto analyze).
 - All search runs in a **Web Worker**, so the board never freezes while the engine thinks.
 
-## Using it with a DonutSurge game
+## The extension: analysis on the game page
+
+The recommended way. The extension **is** the analyzer: it reads the board on the game page, runs
+Stockfish inside the extension and draws the best move, the top three lines and arrows on the page.
+No app tab, no relay, no local server, nothing loaded from the network.
+
+1. Download `chess-coach-extension.zip` from the [latest release](https://github.com/arsnexc/Chess-Bot/releases)
+   (or press **Extension** in the app's Live tab) and unzip it.
+2. `chrome://extensions` → **Developer mode** → **Load unpacked** → pick the unzipped folder.
+3. Open the game. A panel appears with the recommendation.
+
+What it does on the page:
+
+- Reads chessground-style boards (`<piece>` elements with percentage placement or `translate()`),
+  square grids (`square-e4` style classes, `data-square` attributes), CSS-class pieces and text boards.
+- Tracks the position as a real game, so it can infer castling rights (the DOM cannot tell you) and
+  therefore suggests `O-O` rather than `Kf1`. Promotion is inferred from the piece that lands.
+- Shows the panel copy of the board with your own arrows — it never writes to the game's elements.
+- Toolbar icon pauses/resumes; right-click → **Options** sets depth, think time and arrow behaviour.
+- Click the "White/Black to move" pill to correct the side to move: a board image rarely says whose
+  turn it is, and the engine needs it.
+
+If a site's Content-Security-Policy refuses extension workers, the extension falls back to injecting
+`wrapper.js` into the page, which spawns the engine from its own origin.
+
+> Reading a live board is outside assistance. The extension only shows moves and never plays them,
+> but whether the site you play on allows engine help is their call.
+
+## Using the web app with a DonutSurge game
 
 Two ways to keep the position in sync.
 

@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Chess Coach — settings</title>
+    <style>
+      :root {
+        color-scheme: dark;
+      }
+      body {
+        margin: 0;
+        padding: 28px;
+        font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, sans-serif;
+        background: #0d1117;
+        color: #e6edf3;
+      }
+      h1 {
+        font-size: 18px;
+        margin: 0 0 4px;
+      }
+      p.sub {
+        margin: 0 0 20px;
+        color: #8b98a5;
+        font-size: 12.5px;
+      }
+      form {
+        max-width: 460px;
+        display: flex;
+        flex-direction: column;
+        gap: 18px;
+      }
+      fieldset {
+        border: 1px solid #26313d;
+        border-radius: 10px;
+        padding: 14px 16px;
+        margin: 0;
+      }
+      legend {
+        padding: 0 6px;
+        font-weight: 600;
+        font-size: 12px;
+        color: #9fb0c0;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+      }
+      label.row {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 5px 0;
+      }
+      input[type='range'] {
+        width: 100%;
+      }
+      .value {
+        font-variant-numeric: tabular-nums;
+        color: #34d399;
+        font-weight: 700;
+      }
+      button {
+        align-self: flex-start;
+        background: #1d4ed8;
+        color: #fff;
+        border: 0;
+        border-radius: 8px;
+        padding: 9px 16px;
+        font: 600 13px ui-sans-serif, system-ui, sans-serif;
+        cursor: pointer;
+      }
+      .note {
+        color: #34d399;
+        font-size: 12px;
+        min-height: 18px;
+      }
+      .warn {
+        border: 1px solid rgba(251, 191, 36, 0.35);
+        background: rgba(251, 191, 36, 0.08);
+        color: #fde68a;
+        border-radius: 8px;
+        padding: 10px 12px;
+        font-size: 12px;
+        line-height: 1.45;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Chess Coach</h1>
+    <p class="sub">Analyzes the chess board on the page you are viewing. Nothing leaves your browser.</p>
+
+    <div class="warn">
+      This extension shows engine moves on a live game. That is outside assistance — most competitive
+      sites forbid it, and being caught can cost your account. It never plays a move for you.
+    </div>
+
+    <form id="settings">
+      <fieldset>
+        <legend>Strength</legend>
+        <label class="row">
+          Depth <span class="value" id="depth-value">18</span>
+          <input id="depth" type="range" min="6" max="30" step="1" value="18" />
+        </label>
+        <label class="row">
+          Think time <span class="value" id="time-value">1.2s</span>
+          <input id="time" type="range" min="300" max="6000" step="100" value="1200" />
+        </label>
+      </fieldset>
+
+      <fieldset>
+        <legend>Behaviour</legend>
+        <label class="row"><input type="checkbox" name="enabled" checked /> Analyze automatically</label>
+        <label class="row"><input type="checkbox" name="showArrows" checked /> Show move arrows on my board copy</label>
+        <label class="row"><input type="radio" name="mode" value="panel" checked /> Show the panel</label>
+        <label class="row"><input type="radio" name="mode" value="overlay" /> Compact badge only</label>
+      </fieldset>
+
+      <button type="submit">Save</button>
+      <p class="note" id="saved"></p>
+    </form>
+
+    <script src="options.js"></script>
+  </body>
+</html>

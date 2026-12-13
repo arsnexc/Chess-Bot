@@ -1,22 +1,37 @@
-// Service worker for the Chess Coach reader extension.
+// Service worker for the Chess Coach extension.
 //
-// The toolbar button opens the Chess Coach app with this tab's game URL, so the
-// app can pick the right room and hand back the board it is already watching.
+// The content script does the reading and the analysis; this worker only owns
+// the toolbar button (pause/resume), the settings page and per-tab icons.
 
-const DEFAULT_APP = 'https://donutsurge.com/games/chess';
+const APP_URL = 'chrome.runtime.openOptionsPage';
+
+const ON_ICON = 'icon-48.png';
+const OFF_ICON = 'icon-off-48.png';
 
 chrome.action.onClicked.addListener(async (tab) => {
+  if (!tab?.id) {
+    await chrome.runtime.openOptionsPage();
+    return;
+  }
+  // clicking the toolbar button pauses/resumes the analyzer on that tab
   try {
-    const stored = await chrome.storage.local.get(['appUrl']);
-    const app = stored.appUrl || DEFAULT_APP;
-    const url = new URL(app);
-    if (tab?.url) url.searchParams.set('from', tab.url);
-    await chrome.tabs.create({ url: url.toString() });
-  } catch (error) {
-    console.error('[chess coach] could not open the app', error);
+    await chrome.tabs.sendMessage(tab.id, { type: 'chesscoach:toggle' });
+  } catch {
+    // no content script on this tab (not a page we inject into)
+    await chrome.runtime.openOptionsPage();
   }
 });
 
-chrome.runtime.onInstalled.addListener(() => {
-  console.info('[chess coach] reader installed; open your game and start the app.');
+chrome.runtime.onMessage.addListener((message: { type?: string; enabled?: boolean }, sender) => {
+  if (message?.type !== 'chesscoach:state' || !sender.tab?.id) return;
+  void chrome.action.setIcon({
+    tabId: sender.tab.id,
+    path: message.enabled ? ON_ICON : OFF_ICON,
+  });
 });
+
+chrome.runtime.onInstalled.addListener((details) => {
+  console.info('[chess coach] installed', details.reason);
+});
+
+void APP_URL;

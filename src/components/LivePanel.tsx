@@ -2,8 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import type { UseLiveResult } from '../lib/useLive';
 import { countPieces, fenToSquares, squaresToFen } from '../live/reader';
 import { readerBookmarklet, readerInjectionSnippet, READER_URL } from '../live/snippet';
-import { base64ToBytes, buildZip, downloadBytes } from '../live/zip';
-import { BACKGROUND_JS, ICONS, MANIFEST_JSON, READER_SOURCE } from '../generated/reader-assets';
+import { EXTENSION_ZIP } from '../live/snippet';
 
 interface LivePanelProps {
   live: UseLiveResult;
@@ -38,7 +37,6 @@ export function LivePanel({ live, appOrigin, onUsePosition, recommendation, watc
   const [snippetOpen, setSnippetOpen] = useState<'bookmarklet' | 'console' | 'file' | 'extension' | null>(
     null
   );
-  const [extensionState, setExtensionState] = useState<'idle' | 'building' | 'ready' | 'failed'>('idle');
   const [copied, setCopied] = useState<string | null>(null);
   const [bookmarkHref, setBookmarkHref] = useState('');
 
@@ -74,31 +72,6 @@ export function LivePanel({ live, appOrigin, onUsePosition, recommendation, watc
     } catch {
       setCopied('bad-fen');
       setTimeout(() => setCopied(null), 1600);
-    }
-  };
-
-  /**
-   * Bundles the reader, manifest, service worker and icons into one zip the user
-   * unzips and loads with "Load unpacked". Files are fetched from the app itself,
-   * so a hosted copy works with no build step.
-   */
-  const downloadExtension = () => {
-    setExtensionState('building');
-    try {
-      const entries = [
-        { name: 'chess-coach-extension/manifest.json', data: MANIFEST_JSON },
-        { name: 'chess-coach-extension/background.js', data: BACKGROUND_JS },
-        { name: 'chess-coach-extension/reader.js', data: READER_SOURCE },
-        ...Object.entries(ICONS).map(([name, base64]) => ({
-          name: `chess-coach-extension/${name}`,
-          data: base64ToBytes(base64),
-        })),
-      ];
-      downloadBytes(buildZip(entries), 'chess-coach-extension.zip');
-      setExtensionState('ready');
-    } catch (err) {
-      console.error(err);
-      setExtensionState('failed');
     }
   };
 
@@ -271,40 +244,27 @@ export function LivePanel({ live, appOrigin, onUsePosition, recommendation, watc
       {snippetOpen === 'extension' && (
         <div className="snippet">
           <p className="tiny muted">
-            Install the reader once as a Chrome extension and it loads on its own for every game — no
-            pasting, nothing to remember. One-time setup:
+            <strong>The extension is the whole app.</strong> It analyzes the board on the game page itself
+            with Stockfish — no app tab, no relay, no local server. Install it once:
           </p>
           <ol className="steps tight">
             <li>Download the zip below and unzip it.</li>
             <li>
               Open <code>chrome://extensions</code>, switch on <strong>Developer mode</strong>, click{' '}
-              <strong>Load unpacked</strong> and choose that folder.
+              <strong>Load unpacked</strong> and choose the unzipped folder.
             </li>
             <li>
-              Open your game, then open this app in another tab. The reader connects automatically and
-              this panel goes live. On a hosted copy of the app, open the app from the extension button or
-              add <code>?from=&lt;game url&gt;</code> to its address.
+              Open your game. A Chess Coach panel appears on the page with the best move, the top lines and
+              arrows. Click the toolbar icon to pause or resume; right-click it → Options for strength.
             </li>
           </ol>
-          <button className="btn small primary" onClick={downloadExtension} disabled={extensionState === 'building'}>
-            {extensionState === 'building'
-              ? 'Building zip…'
-              : extensionState === 'ready'
-                ? 'Download again'
-                : 'Download extension (.zip)'}
-          </button>
-          {extensionState === 'ready' && (
-            <p className="tiny muted">
-              Unzip it, then load the unzipped folder with <strong>Load unpacked</strong>. If the download
-              did not start, fetch the files directly from <code>/extension/</code>.
-            </p>
-          )}
-          {extensionState === 'failed' && (
-            <p className="tiny neg">
-              Could not build the zip from this address. Load the folder from <code>/extension/</code> in
-              the deployed build instead.
-            </p>
-          )}
+          <a className="btn small primary" href={EXTENSION_ZIP} download="chess-coach-extension.zip">
+            Download extension (.zip)
+          </a>
+          <p className="tiny muted">
+            The extension never talks to this page or to any server; the engine ships inside it. The reader
+            options below are only needed if you want the recommendation mirrored here as well.
+          </p>
         </div>
       )}
 

@@ -39,6 +39,10 @@ self.onmessage = async (event: MessageEvent) => {
     getEngine();
     return;
   }
+  // the same worker is also spawned directly by the extension's content script,
+  // which passes the engine URL up front instead of via an init message
+  const withEngine = msg as { engineUrl?: unknown };
+  if (typeof withEngine.engineUrl === 'string') engineUrl = withEngine.engineUrl;
 
   try {
     const instance = getEngine();

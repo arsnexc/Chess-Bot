@@ -1,6 +1,8 @@
 // Helpers that produce the snippets a user pastes into the game page.
 
 export const READER_URL = '/reader.js';
+/** the built on-page analyzer extension, zipped for "Load unpacked" */
+export const EXTENSION_ZIP = '/chess-coach-extension.zip';
 export const READER_ENTRY = 'src/live/reader-main.ts';
 export const BRIDGE_PORT = 8787;
 export const BRIDGE_PATH = '/bridge';

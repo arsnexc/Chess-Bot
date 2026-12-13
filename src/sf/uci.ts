@@ -73,6 +73,55 @@ export class UciEngine {
     this.worker.onmessage = (event: MessageEvent) => this.handleLine(String(event.data));
   }
 
+  /**
+   * The main-thread wrapper, for pages that cannot host a nested worker (a
+   * content script on a strict-CSP page, for instance). Stockfish is itself a
+   * worker script, so it still needs `engineUrl` to spawn; the wrapper only
+   * decodes start/finish frames and forwards the rest as raw UCI text.
+   */
+  static async fromWrapper(wrapperUrl: string, engineUrl: string, wasmUrl: string, timeoutMs = 30000): Promise<UciEngine> {
+    const worker = new Worker(wrapperUrl);
+    const engine: UciEngine = Object.create(UciEngine.prototype) as UciEngine;
+    const state = engine as unknown as {
+      worker: Worker;
+      partial: Map<number, Line>;
+      lastInfo: { depth: number; nodes: number; nps: number };
+      onInfo: ((info: EngineInfo) => void) | null;
+      waiters: Waiter[];
+      searching: boolean;
+    };
+    state.worker = worker;
+    state.partial = new Map();
+    state.lastInfo = { depth: 0, nodes: 0, nps: 0 };
+    state.onInfo = null;
+    state.waiters = [];
+    state.searching = false;
+
+    return new Promise<UciEngine>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('engine did not start')), timeoutMs);
+      worker.onmessage = (event: MessageEvent) => {
+        const raw = event.data;
+        if (typeof raw === 'object' && raw && 'ccFrame' in raw) {
+          const frame = raw as { ccFrame: string; message?: string };
+          if (frame.ccFrame === 'error') {
+            clearTimeout(timer);
+            reject(new Error(frame.message ?? 'engine failed'));
+          } else {
+            clearTimeout(timer);
+            resolve(engine);
+          }
+          return;
+        }
+        engine.handleLine(String(raw));
+      };
+      worker.onerror = (event) => {
+        clearTimeout(timer);
+        reject(new Error(String((event as ErrorEvent).message ?? 'engine crashed')));
+      };
+      worker.postMessage({ ccStart: engineUrl, wasmUrl });
+    });
+  }
+
   onProgress(callback: ((info: EngineInfo) => void) | null): void {
     this.onInfo = callback;
   }
@@ -109,11 +158,11 @@ export class UciEngine {
     this.send('ucinewgame');
   }
 
-  private send(command: string): void {
+  send(command: string): void {
     this.worker.postMessage(command);
   }
 
-  private handleLine(line: string): void {
+  handleLine(line: string): void {
     if (line.startsWith('bestmove')) this.searching = false;
     if (this.waiters.length) {
       const fired = this.waiters.filter((waiter) => waiter.match(line));
@@ -196,6 +245,11 @@ export class UciEngine {
       }
     }
     return out;
+  }
+
+  /** Frees the engine; safe to call twice. */
+  destroy(): void {
+    this.worker.terminate();
   }
 
   /** True when the position itself is already decided. */
