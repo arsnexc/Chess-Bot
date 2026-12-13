@@ -4,13 +4,26 @@
 //
 //   npm run build:extension && npm run test:extension
 
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { Worker as NodeWorker } from 'node:worker_threads';
 import { JSDOM } from 'jsdom';
 import { Chess } from 'chess.js';
 
 const EXT = 'dist/extension';
+console.log('extension suite — engine file:', EXT + '/engine/stockfish.js');
 let failures = 0;
+
+// fail loudly rather than with a stack trace buried in jsdom noise
+for (const file of ['content.js', 'manifest.json', 'engine/stockfish.js']) {
+  if (!existsSync(`${EXT}/${file}`)) {
+    console.error(`missing ${EXT}/${file} — run npm run build:extension first`);
+    process.exit(1);
+  }
+}
+if (statSync(`${EXT}/engine/stockfish.js`).size < 1_000_000) {
+  console.error(`${EXT}/engine/stockfish.js looks truncated; rebuild the extension`);
+  process.exit(1);
+}
 
 function expect(label: string, ok: boolean, detail = '') {
   if (ok) {
