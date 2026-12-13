@@ -872,3 +872,240 @@ input[type='range']::-webkit-slider-thumb {
 .promo-btn:hover {
   outline: 2px solid var(--green);
 }
+
+/* ------------------------------ live mode ------------------------------- */
+
+.live-tab {
+  position: relative;
+}
+
+.tab-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-left: 7px;
+  border-radius: 50%;
+  background: var(--green);
+  box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.16);
+  vertical-align: middle;
+}
+
+.pill.live {
+  background: rgba(52, 211, 153, 0.14);
+  color: var(--green);
+  border: 1px solid rgba(52, 211, 153, 0.35);
+}
+
+.pill.warn {
+  background: rgba(245, 158, 11, 0.12);
+  color: var(--amber);
+  border: 1px solid rgba(245, 158, 11, 0.3);
+}
+
+.pill.bad {
+  background: rgba(248, 113, 113, 0.1);
+  color: #f87171;
+  border: 1px solid rgba(248, 113, 113, 0.3);
+}
+
+.live-chip {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--green);
+  border: 1px solid rgba(52, 211, 153, 0.3);
+  background: rgba(52, 211, 153, 0.08);
+  border-radius: 999px;
+  padding: 3px 9px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 55%;
+}
+
+.live .panel-head {
+  margin-bottom: 10px;
+}
+
+.live-room {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.live-room label {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--muted);
+}
+
+.live-room input {
+  flex: 1;
+  min-width: 0;
+  background: #0f151c;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  font-size: 12px;
+  padding: 7px 9px;
+  font-family: ui-monospace, Menlo, monospace;
+}
+
+.live-state {
+  margin-top: 10px;
+  padding: 11px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: #0f151c;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.live-fen {
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 10.5px;
+  color: #b9c6d4;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.live-meta {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.live-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.live-actions .btn {
+  padding: 7px 10px;
+  font-size: 12px;
+}
+
+.live-rec {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: rgba(52, 211, 153, 0.08);
+  border: 1px solid rgba(52, 211, 153, 0.3);
+  font-size: 12.5px;
+}
+
+.best-san.small {
+  font-size: 20px;
+}
+
+.live-tools {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+
+.btn.small {
+  padding: 6px 10px;
+  font-size: 11.5px;
+}
+
+.snippet {
+  margin-top: 10px;
+  padding: 11px;
+  border: 1px dashed #2f3b48;
+  border-radius: 11px;
+  background: #0f151c;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.snippet code {
+  display: block;
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: #9fb3c8;
+  background: #0a0f14;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 9px;
+  max-height: 120px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
+.bookmarklet {
+  display: inline-block;
+  padding: 8px 14px;
+  border-radius: 9px;
+  background: linear-gradient(180deg, #2f7cf6, #2160c4);
+  color: #fff;
+  font-size: 12.5px;
+  font-weight: 700;
+  text-decoration: none;
+  width: fit-content;
+}
+
+.steps.tight {
+  gap: 6px;
+  font-size: 12px;
+  margin-top: 4px;
+}
+
+kbd {
+  font-family: ui-monospace, Menlo, monospace;
+  font-size: 10.5px;
+  border: 1px solid var(--border);
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  padding: 1px 5px;
+  background: #0f151c;
+}
+
+.file-pick {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.file-pick input {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.bridge-config {
+  margin-top: 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: #0f151c;
+}
+
+.bridge-config summary {
+  font-size: 11.5px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.bridge-config .live-room {
+  margin-top: 8px;
+}
+
+.turn-select {
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  color: var(--text);
+  font-size: 12px;
+  padding: 8px 6px;
+}

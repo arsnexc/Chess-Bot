@@ -8,10 +8,13 @@ import type { Level, SearchResult } from './engine/search';
 import { legalMoves, moveToSan, Position } from './engine/board';
 import { moveToUci, type Move } from './engine/types';
 import { Guide } from './components/Guide';
+import { LivePanel } from './components/LivePanel';
+import { useLive } from './lib/useLive';
+import { squaresToFen } from './live/reader';
 
 const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
 
-type Mode = 'play' | 'analyze' | 'setup';
+type Mode = 'play' | 'analyze' | 'setup' | 'live';
 
 interface HistoryEntry {
   san: string;
@@ -29,6 +32,12 @@ const LEVEL_LABEL: Record<Level, string> = {
 
 export default function App() {
   const engine = useEngine();
+  const live = useLive();
+  const [watching, setWatching] = useState(false);
+  const [liveRec, setLiveRec] = useState<{ san: string; score: number; line: string[] } | null>(null);
+  const liveSeenFen = useRef('');
+  const recommendSeq = useRef(0);
+  const runAnalysisRef = useRef<((fen: string, hist: (string | HistoryEntry)[]) => Promise<void>) | null>(null);
 
   const [mode, setMode] = useState<Mode>('play');
   // `fens` holds the position after every ply, starting with the initial
@@ -136,6 +145,10 @@ export default function App() {
     [engine, depth, thinkMs]
   );
 
+  useEffect(() => {
+    runAnalysisRef.current = runAnalysis;
+  }, [runAnalysis]);
+
   // Analyze whenever the position changes (in analyze mode, or with the live
   // coach enabled during a game).
   useEffect(() => {
@@ -147,6 +160,71 @@ export default function App() {
     void runAnalysis(fen, history);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fen, mode, autoAnalyze, engine.ready, playVsBot, turn, botColor]);
+
+  /* ------------------------------ live board ------------------------------- */
+
+  // A position pushed by the reader becomes the board in live mode.
+  const liveFenIncoming = live.position ? squaresToFen(live.position.squares, live.position.turn) : '';
+  useEffect(() => {
+    if (mode !== 'live' || !liveFenIncoming) return;
+    if (liveSeenFen.current === liveFenIncoming) return;
+    liveSeenFen.current = liveFenIncoming;
+    setFens([liveFenIncoming]);
+    setHistory([]);
+    setViewPly(0);
+    setSelection(null);
+    setAnalysis(null);
+    setLiveRec(null);
+  }, [mode, liveFenIncoming]);
+
+  const useLivePosition = useCallback((nextFen: string, nextTurn: 'w' | 'b') => {
+    liveSeenFen.current = nextFen;
+    setFens([nextFen]);
+    setHistory([]);
+    setViewPly(0);
+    setSelection(null);
+    setAnalysis(null);
+    setLiveRec(null);
+    setMode('live');
+    setAutoAnalyze(true);
+    void runAnalysisRef.current?.(nextFen, []);
+    void nextTurn;
+  }, []);
+
+  // Watch mode: score the newest live position with a small budget and push the
+  // recommendation back to the reader panel on the game page.
+  useEffect(() => {
+    if (mode !== 'live' || !watching || !live.position || !engine.ready) return;
+    const fenToScore = squaresToFen(live.position.squares, live.position.turn);
+    const seq = ++recommendSeq.current;
+    const timer = window.setTimeout(async () => {
+      try {
+        const result = await engine.analyze({
+          fen: fenToScore,
+          history: [fenToScore],
+          depth: Math.min(depth, 12),
+          timeMs: 700,
+          topN: 3,
+        });
+        if (seq !== recommendSeq.current) return;
+        const best = result.lines[0];
+        if (!best) return;
+        const recommendation = { san: best.san, score: best.score, line: best.pv };
+        setLiveRec(recommendation);
+        setAnalysis(result);
+        live.sendRecommendation({
+          uci: best.uci,
+          san: best.san,
+          score: best.score,
+          line: best.pv,
+        });
+      } catch (err) {
+        console.error(err);
+      }
+    }, 120);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, watching, liveFenIncoming, engine.ready, depth]);
 
   /* -------------------------------- gameplay ------------------------------- */
 
@@ -387,6 +465,16 @@ export default function App() {
           <button className={mode === 'setup' ? 'tab active' : 'tab'} onClick={() => setMode('setup')}>
             Set up
           </button>
+          <button
+            className={mode === 'live' ? 'tab active live-tab' : 'tab live-tab'}
+            onClick={() => {
+              setMode('live');
+              if (live.status === 'idle') live.connect();
+            }}
+          >
+            Live
+            {live.status === 'connected' && <span className="tab-dot" />}
+          </button>
         </nav>
         <a className="donut-link" href="https://donutsurge.com/games/chess?table=8f6cb5c23503" target="_blank" rel="noreferrer">
           DonutSurge table ↗
@@ -413,6 +501,12 @@ export default function App() {
                 <span className={`dot-turn ${turn === 'w' ? 'white' : 'black'}`} />
                 <strong>{turn === 'w' ? 'White' : 'Black'} to move</strong>
                 {thinking && <span className="thinking">engine thinking…</span>}
+                {mode === 'live' && live.position && (
+                  <span className="live-chip">
+                    live · {live.position.source}
+                    {live.lastMove ? ` · ${squareLabel(live.lastMove.from)}→${squareLabel(live.lastMove.to)}` : ''}
+                  </span>
+                )}
               </div>
             </div>
           </div>
@@ -514,6 +608,16 @@ export default function App() {
         </section>
 
         <aside className="side">
+          {mode === 'live' && (
+            <LivePanel
+              live={live}
+              appOrigin={window.location.origin}
+              onUsePosition={useLivePosition}
+              recommendation={liveRec}
+              watching={watching}
+              setWatching={setWatching}
+            />
+          )}
           <div className="panel settings">
             <header className="panel-head">
               <h2>Engine</h2>

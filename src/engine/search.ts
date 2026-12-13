@@ -63,6 +63,8 @@ export interface Line {
 }
 
 export interface SearchResult {
+  /** FEN of the analysed position, so stale results can be recognised */
+  fen: string;
   best: string | null;
   bestSan: string | null;
   score: number;
@@ -137,9 +139,9 @@ export class Searcher {
 
   analyze(
     fen: string,
-    opts: { depth?: number; timeMs?: number; topN?: number; useBook?: boolean } = {}
+    opts: { depth?: number; timeMs?: number; topN?: number; useBook?: boolean; hint?: string } = {}
   ): SearchResult {
-    const { depth = 40, timeMs = 1500, topN = 3, useBook = false } = opts;
+    const { depth = 40, timeMs = 1500, topN = 3, useBook = false, hint } = opts;
     const start = Date.now();
     this.deadline = start + timeMs;
     this.stopped = false;
@@ -147,6 +149,7 @@ export class Searcher {
     this.pos = new Position(fen);
 
     const blank: SearchResult = {
+      fen,
       best: null,
       bestSan: null,
       score: 0,
@@ -187,6 +190,60 @@ export class Searcher {
       return { ...blank, gameOver: true, resultText: this.pos.inCheck() ? 'Checkmate' : 'Stalemate' };
     }
 
+    // A hint (from a live board reader) is searched first, so watch mode can
+    // score one move with a small budget instead of re-searching everything.
+    if (hint) {
+      const hinted = uciToMove(hint);
+      const idx = rootMoves.findIndex((m) => m === hinted || moveToUci(m) === hint);
+      if (idx > 0) {
+        const [m] = rootMoves.splice(idx, 1);
+        rootMoves.unshift(m);
+      }
+      const hintDepth = Math.min(depth, 12);
+      const scores = new Map<number, number>();
+      let best = rootMoves[0];
+      let bestScore = -MATE_MAX;
+      for (const move of rootMoves) {
+        if (this.checkTime()) break;
+        this.pos.makeMove(move);
+        const score = -this.negamax(hintDepth - 1, -MATE_MAX, MATE_MAX, 1, true);
+        this.pos.unmakeMove();
+        if (this.stopped) break;
+        scores.set(move, score);
+        if (score > bestScore) {
+          bestScore = score;
+          best = move;
+        }
+      }
+      const order = rootMoves
+        .map((m) => ({ move: m, score: scores.get(m) ?? -MATE_MAX }))
+        .sort((a, b) => b.score - a.score);
+      const finalScore = scores.get(best) ?? bestScore;
+      const lines: Line[] = order.slice(0, Math.max(1, topN)).map(({ move, score }) => {
+        const san = moveToSan(this.pos, move);
+        return {
+          uci: moveToUci(move),
+          san,
+          score,
+          mate: scoreToMate(score),
+          pv: [san, ...this.extractPvSan(this.pos, 8)],
+        };
+      });
+      return {
+        ...blank,
+        best: lines[0]?.uci ?? null,
+        bestSan: lines[0]?.san ?? null,
+        score: finalScore,
+        mate: scoreToMate(finalScore),
+        depth: hintDepth,
+        nodes: this.nodes,
+        timeMs: Date.now() - start,
+        pv: lines[0]?.pv ?? [],
+        pvSan: lines[0]?.pv ?? [],
+        lines,
+      };
+    }
+
     let bestScore = 0;
     let depthReached = 0;
     let scores = new Map<number, number>();
@@ -222,6 +279,7 @@ export class Searcher {
     });
 
     return {
+      fen,
       best: moveToUci(best),
       bestSan: lines[0]?.san ?? moveToSan(this.pos, best),
       score: finalScore,
