@@ -146,6 +146,11 @@ export function LivePanel({ live, appOrigin, onUsePosition, recommendation, watc
           </button>
         </div>
       </details>
+      <p className={`tiny ${live.offline ? 'neg' : 'muted'}`}>
+        {live.offline
+          ? 'No relay reachable. The reader needs a running relay process — locally that is `npm run dev` (or `npm run serve`), which serves this page and the relay together. A hosted copy of this page has no relay, so live reading cannot connect there.'
+          : ''}
+      </p>
       <p className="tiny muted">
         {live.status === 'connected'
           ? `Relay ${live.bridgeAddress} · ${live.peers} client${live.peers === 1 ? '' : 's'} in this room`
@@ -204,7 +209,8 @@ export function LivePanel({ live, appOrigin, onUsePosition, recommendation, watc
       <h3 className="sub">Start the reader on the game page</h3>
       <ol className="steps tight">
         <li>
-          Leave this tab open. It hosts both the analysis and the relay.
+          Run this app with <code>npm run dev</code> (or <code>npm run serve</code>) and keep the tab open:
+          that process hosts the relay the reader dials.
         </li>
         <li>
           On the DonutSurge tab press <kbd>F12</kbd>, open <strong>Console</strong>, paste the one-liner and
@@ -305,16 +311,19 @@ export function LivePanel({ live, appOrigin, onUsePosition, recommendation, watc
       {snippetOpen === 'file' && (
         <div className="snippet">
           <p className="tiny muted">
-            Best when CSP blocks inline scripts: save this to a file, then add it with a userscript
-            manager or open the file once and choose it below.
+            Best when the site blocks inline scripts. Drag this link to your bookmarks bar and click it on
+            the game page (a javascript: bookmark runs even when the console refuses pasted code):
           </p>
+          <a className="btn small" href={bookmarkHref} onClick={(e) => e.preventDefault()}>
+            Read board
+          </a>
           <a className="btn small" href={`${appOrigin}${READER_URL}`} download="chess-coach-reader.js">
             Download reader script
           </a>
-          <label className="file-pick">
-            <span>or pick the downloaded file</span>
-            <input type="file" accept=".js,text/javascript" onChange={() => setSnippetOpen('console')} />
-          </label>
+          <p className="tiny muted">
+            The download is the raw reader for userscript managers (Tampermonkey: new script, paste it).
+            Loading it as a plain <code>&lt;script&gt;</code> from disk will not connect.
+          </p>
         </div>
       )}
 
