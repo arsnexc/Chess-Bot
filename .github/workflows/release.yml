@@ -100,7 +100,7 @@ jobs:
             test -s "$f" || { echo "missing $f"; exit 1; }
           done
           node -e "const m=require('./chess-coach-extension/manifest.json'); const js=m.content_scripts[0].js; if(!js.includes('content.js')) throw new Error('content script not wired');"
-          echo "extension verified
+          echo "extension verified"
 
       - name: Create the release
         env:
