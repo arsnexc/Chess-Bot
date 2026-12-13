@@ -52,6 +52,10 @@ jobs:
       - name: Typecheck
         run: npx tsc --noEmit
 
+      # build first: the app and extension suites run the real bundles
+      - name: Build
+        run: npm run build
+
       - name: Test
         run: |
           npm test
@@ -59,9 +63,6 @@ jobs:
           npm run test:reader
           npm run test:app
           npm run test:extension
-
-      - name: Build
-        run: npm run build
 
       - name: Work out the version
         id: version
