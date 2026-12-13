@@ -4,13 +4,25 @@
 //
 //   npm run build:extension && npm run test:extension
 
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
+import { createContext, runInContext } from 'node:vm';
 import { Worker as NodeWorker } from 'node:worker_threads';
 import { JSDOM } from 'jsdom';
 import { Chess } from 'chess.js';
 import { diffPositions, readBoardFromDocument } from '../live/reader';
 
 const EXT = 'dist/extension';
+
+/** The parts of an MV3 manifest this suite inspects. */
+interface Manifest {
+  manifest_version?: number;
+  background?: { service_worker?: string };
+  options_page?: string;
+  action?: { default_popup?: string; default_icon?: Record<string, string> };
+  icons?: Record<string, string>;
+  content_scripts?: { js?: string[]; css?: string[] }[];
+  web_accessible_resources?: { resources?: string[] }[];
+}
 console.log('extension suite — engine file:', EXT + '/engine/stockfish.js');
 let failures = 0;
 
@@ -200,6 +212,97 @@ function makePage(startFen: string): Page {
     },
   };
 }
+
+// ---------------------------------------------------------------------------
+// Would Chrome accept this folder?
+//
+// This section exists because it did not: background.js once shipped as
+// TypeScript copied straight out of public/, so "Load unpacked" failed with
+// "Uncaught SyntaxError: Unexpected token ':'" and the toolbar button was dead.
+// Nothing executed the worker or looked at the manifest, so every other check
+// passed while the extension was unusable. These checks run before any of the
+// behavioural ones.
+// ---------------------------------------------------------------------------
+
+await section('is a loadable extension', async () => {
+  const manifestPath = `${EXT}/manifest.json`;
+  let manifest: Manifest = {};
+  let parsed = true;
+  try {
+    manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as Manifest;
+  } catch (error) {
+    parsed = false;
+    console.error('manifest.json does not parse:', String(error));
+  }
+  expect('manifest is valid JSON', parsed);
+  expect('manifest_version is 3', manifest.manifest_version === 3);
+
+  // every file the manifest names must exist, or Chrome refuses the whole folder
+  const refs: string[] = [
+    manifest.background?.service_worker,
+    manifest.options_page,
+    manifest.action?.default_popup,
+    ...Object.values(manifest.action?.default_icon ?? {}),
+    ...Object.values(manifest.icons ?? {}),
+    ...(manifest.content_scripts ?? []).flatMap((script) => [...(script.js ?? []), ...(script.css ?? [])]),
+    ...(manifest.web_accessible_resources ?? []).flatMap((entry) => entry.resources ?? []),
+  ].filter((ref): ref is string => typeof ref === 'string');
+  const missing = refs.filter((ref) => !existsSync(`${EXT}/${ref}`));
+  expect('every file the manifest names exists', missing.length === 0, missing.join(', ') || `${refs.length} refs`);
+
+  // Every script that ships must be valid JavaScript. A syntax error in the
+  // service worker is fatal and silent: no error in any page, just a button
+  // that does nothing.
+  const scripts: string[] = [];
+  for (const entry of readdirSync(EXT)) if (entry.endsWith('.js')) scripts.push(entry);
+  for (const entry of readdirSync(`${EXT}/engine`)) if (entry.endsWith('.js')) scripts.push(`engine/${entry}`);
+  const broken: string[] = [];
+  for (const script of scripts) {
+    const source = readFileSync(`${EXT}/${script}`, 'utf8');
+    try {
+      // parse without executing, and without treating this as a module
+      new Function(source);
+    } catch (error) {
+      broken.push(`${script}: ${(error as Error).message}`);
+    }
+  }
+  expect('every shipped script is valid JavaScript', broken.length === 0, broken.join(' | ') || `${scripts.length} scripts`);
+
+  // The service worker is not covered by the browser checks below, so give it
+  // the chrome API it expects and run its handlers. A worker that throws on
+  // load, or that never wires the toolbar button, is broken even though the
+  // page panel would look fine.
+  const workerSource = readFileSync(`${EXT}/${manifest.background?.service_worker ?? 'background.js'}`, 'utf8');
+  const listeners = { action: 0, message: 0, installed: 0 };
+  const icons: string[] = [];
+  const sandbox = {
+    console,
+    chrome: {
+      action: {
+        onClicked: { addListener: () => void listeners.action++ },
+        setIcon: ({ path }: { path: string }) => void icons.push(path),
+      },
+      runtime: {
+        onMessage: { addListener: () => void listeners.message++ },
+        onInstalled: { addListener: () => void listeners.installed++ },
+        openOptionsPage: async () => {},
+      },
+      tabs: { sendMessage: async () => {} },
+    },
+  };
+  let workerError = '';
+  try {
+    runInContext(workerSource, createContext(sandbox), { filename: 'background.js' });
+  } catch (error) {
+    workerError = String(error);
+  }
+  expect('the service worker runs', workerError === '', workerError.slice(0, 160));
+  expect(
+    'the service worker wires the toolbar and message handlers',
+    listeners.action === 1 && listeners.message === 1 && listeners.installed === 1,
+    JSON.stringify(listeners)
+  );
+});
 
 await section('loads on a game page', async () => {
   const start = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';

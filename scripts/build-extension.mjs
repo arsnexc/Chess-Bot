@@ -34,6 +34,7 @@ await build({
     content: resolve(root, 'src/extension/content.ts'),
     wrapper: resolve(root, 'src/extension/wrapper.ts'),
     options: resolve(root, 'src/extension/options.ts'),
+    background: resolve(root, 'src/extension/background.ts'),
   },
   outdir: outDir,
   bundle: true,
@@ -57,7 +58,6 @@ await copyFile(resolve(root, 'public/engine/NOTICE.md'), resolve(outDir, 'engine
 const manifest = JSON.parse(await readFile(resolve(root, 'public/manifest.json'), 'utf8'));
 manifest.version = pkg.version;
 await writeFile(resolve(outDir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
-await copyFile(resolve(root, 'public/background.js'), resolve(outDir, 'background.js'));
 await copyFile(resolve(root, 'public/options.html'), resolve(outDir, 'options.html'));
 
 // if the standalone reader has been built, ship it too: some users want the
