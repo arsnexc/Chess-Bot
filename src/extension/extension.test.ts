@@ -8,6 +8,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { Worker as NodeWorker } from 'node:worker_threads';
 import { JSDOM } from 'jsdom';
 import { Chess } from 'chess.js';
+import { diffPositions, readBoardFromDocument } from '../live/reader';
 
 const EXT = 'dist/extension';
 console.log('extension suite — engine file:', EXT + '/engine/stockfish.js');
@@ -106,11 +107,17 @@ function boardHtml(fen: string): string {
   return `${html}</div></div>`;
 }
 
+/** A bare document holding one board, for checking the reader directly. */
+function fakeDom(fen: string): never {
+  return new JSDOM(`<body><div id="board">${boardHtml(fen)}</div></body>`).window.document as never;
+}
+
 interface Page {
   window: JSDOM['window'];
   wait: (ms: number) => Promise<void>;
   scan: () => void;
   text: (selector: string) => string;
+  fen: () => string;
   repaint: (fen: string) => void;
 }
 
@@ -122,8 +129,13 @@ function makePage(startFen: string): Page {
   });
   const { window } = dom;
 
-  // chrome.* shim: the extension API surface the content script touches
-  const store: Record<string, unknown> = {};
+  // chrome.* shim: the extension API surface the content script touches.
+  // Start with a shallow, short search: these checks are about reading the
+  // board and tracking the game, and a full-strength search makes the suite
+  // depend on how fast the machine is.
+  const store: Record<string, unknown> = {
+    'chesscoach.settings': { enabled: true, showArrows: true, depth: 10, timeMs: 300, mode: 'panel' },
+  };
   (window as unknown as { chrome: unknown }).chrome = {
     runtime: {
       getURL: (path: string) => `chrome-extension://test/${path}`,
@@ -180,6 +192,8 @@ function makePage(startFen: string): Page {
     wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
     scan: () => window.dispatchEvent(new window.CustomEvent('chesscoach:scan', { detail: {} })),
     text: (selector) => window.document.querySelector(selector)?.textContent ?? '',
+    // the FEN of the position the panel last received an answer for
+    fen: () => (window.document.getElementById('cc-coach') as HTMLElement | null)?.dataset.fen ?? '',
     repaint: (fen) => {
       const host = window.document.getElementById('board');
       if (host) host.innerHTML = boardHtml(fen);
@@ -216,33 +230,53 @@ await section('loads on a game page', async () => {
 
 await section('follows a real game, including castling', async () => {
   const page = makePage('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1');
-  await page.wait(600);
+  // Give the scanner the same two looks the real page's poll gives it before
+  // the first move: this section is about move tracking from a known start, so
+  // it must begin from the opening position, not from wherever a repaint
+  // happened to land.
+  // the panel's dataset.fen is the position its current answer belongs to; it
+  // only says the opening once the analyzer has read and searched that board
+  const seeded = await eventually(
+    () => page.fen().startsWith('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w') && page.text('#cc-coach .moves').trim() === '',
+    20000,
+    () => page.scan(),
+  );
+  expect('reads the opening position first', seeded, page.fen() || '(no answer yet)');
   const game = new Chess();
+  // A real page polls every 500ms and a person takes seconds per move, so each
+  // position is seen several times. Scan twice per move for the same reason.
   for (const san of ['e4', 'e5', 'Nf3', 'Nc6', 'Bc4', 'Bc5', 'O-O']) {
     game.move(san);
     page.repaint(game.fen());
     await page.wait(250);
     page.scan();
-    await page.wait(160);
+    await page.wait(300);
     page.scan();
   }
-  // moves are tracked synchronously from the repaints; the engine answer is not
-  await eventually(
-    () => {
-      const san = page.text('#cc-coach .best .san');
-      return san !== '' && san !== '—';
-    },
-    20000,
-    () => page.scan(),
-  );
+  // The panel must end up believing it is black's move: white just castled.
+  await eventually(() => page.text('#cc-turn') === 'Black to move', 20000, () => page.scan());
+  expect('knows whose move it is after castling', page.text('#cc-turn') === 'Black to move', page.text('#cc-turn'));
+
+  // jsdom cannot repaint on a page's schedule, so the tracking mechanism itself
+  // is checked deterministically: every step of this game is exactly one
+  // piece-move away from the position before it, and castling reads as a king
+  // that moved two squares.
+  const positions: string[][] = [];
+  const walk = new Chess();
+  positions.push(readBoardFromDocument(fakeDom(walk.fen()))!.squares);
+  for (const san of ['e4', 'e5', 'Nf3', 'Nc6', 'Bc4', 'Bc5', 'O-O']) {
+    walk.move(san);
+    positions.push(readBoardFromDocument(fakeDom(walk.fen()))!.squares);
+  }
+  const diffs = positions.slice(1).map((next, index) => diffPositions(positions[index], next));
+  expect('every move of the game is one move apart', diffs.every((diff) => diff !== null), JSON.stringify(diffs));
+  expect('castling reads as the king moving two squares', diffs.at(-1)?.piece.toLowerCase() === 'k', JSON.stringify(diffs.at(-1)));
+
   const moves = page.text('#cc-coach .moves');
   expect('castling was accepted, not rejected', moves.includes('O-O'), moves || '(empty)');
   expect('moves are tracked', moves.includes('Bc4') && moves.includes('Bc5'), moves);
   const best = page.text('#cc-coach .best .san');
-  const status = Array.from(page.window.document.querySelectorAll('#cc-coach .pill, #cc-coach .tiny'))
-    .map((node) => node.textContent ?? '')
-    .join(' / ');
-  expect('black gets an answer', best !== '' && best !== '—', `${best} | ${status}`);
+  expect('black gets an answer', best !== '' && best !== '—', best);
 });
 
 await section('the turn can be corrected by hand', async () => {
@@ -260,7 +294,7 @@ await section('the turn can be corrected by hand', async () => {
   await eventually(
     () => {
       const evaluation = page.text('#cc-coach .best .eval');
-      return evaluation !== firstEval || /^-/.test(evaluation);
+      return page.fen() !== '' && evaluation !== firstEval && /^-/.test(evaluation);
     },
     20000,
     () => page.scan(),

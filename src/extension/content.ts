@@ -75,16 +75,24 @@ function castlingRights(next: string[]): string {
 }
 
 /** Board characters -> a real game, for seeding the tracked one. */
-function seedGame(next: string[], turn: 'w' | 'b' = 'w'): void {
+/**
+ * Makes the tracked game follow `next`. Returns false when the snapshot cannot
+ * be a position — a board caught mid-animation can show two kings or none — in
+ * which case the previous game is kept and the caller waits for a cleaner read.
+ */
+function seedGame(next: string[], turn: 'w' | 'b' = 'w'): boolean {
   const placement = squaresToFen(next, turn).split(' ')[0];
-  const base = `${placement} ${turn} ${castlingRights(next)} - 0 1`;
-  try {
-    game = new Chess(base);
-  } catch {
-    game = new Chess(squaresToFen(next, turn));
+  for (const fen of [`${placement} ${turn} ${castlingRights(next)} - 0 1`, squaresToFen(next, turn)]) {
+    try {
+      game = new Chess(fen);
+      invalidMoves = 0;
+      sanHistory = [];
+      return true;
+    } catch {
+      /* try the plainer form, then give up on this snapshot */
+    }
   }
-  invalidMoves = 0;
-  sanHistory = [];
+  return false;
 }
 let scanTimer: number | undefined;
 let searchSeq = 0;
@@ -199,6 +207,14 @@ async function runSearch(fen: string): Promise<void> {
       multipv: 3,
     });
     if (seq !== searchSeq) return;
+    // A search that produced nothing (a timeout, an engine that was restarted
+    // under us) must not be remembered as the answer for this position: it
+    // would be repainted forever instead of retried.
+    if (!result.best && !result.gameOver) {
+      panel?.setStatus('engine did not answer — retrying', 'warn');
+      queuedFen = fen;
+      return;
+    }
     lastFen = fen;
     lastResult = result;
     paint(result);
@@ -248,7 +264,11 @@ function readBoard(): void {
   // says whose turn it is, so start with white and let the panel's turn toggle
   // correct it in one click.
   if (countPieces(squares) === 0 && countPieces(next) > 0) {
-    seedGame(next, turnOverride ?? 'w');
+    // an unreadable snapshot (half-drawn board) is retried on the next poll
+    if (!seedGame(next, turnOverride ?? 'w')) {
+      ui.setSource('waiting for a clean board read');
+      return;
+    }
     flipped = guessOrientation(document as unknown as DomDocument) === 'black';
     mapped = true;
     squares = next;
@@ -265,26 +285,34 @@ function readBoard(): void {
     return;
   }
 
-  // A board mid-animation can render two pieces on one square or a piece in
-  // flight. Require the same snapshot twice before trusting it, but do not wait
-  // forever: a page that repaints continuously would starve the analyzer.
-  const stable = pending !== null && pending.join('') === next.join('');
-  if (!stable) {
-    pending = next;
-    stalled++;
-    if (stalled < 4) return;
-    // the page never settles; treat the newest snapshot as the truth
+  // A move is its own evidence: if the snapshot is exactly one legal move from
+  // the position we are tracking, it is a real move and waiting for a second
+  // look would only make the panel lag a player who moves faster than the poll.
+  // A snapshot that is *not* one move away may be a board mid-animation (two
+  // pieces on one square, a piece in flight), so that one has to be seen twice
+  // before the game is rebuilt from it.
+  const diff = diffPositions(squares, next);
+  if (!diff) {
+    const stable = pending !== null && pending.join('') === next.join('');
+    if (!stable) {
+      pending = next;
+      stalled++;
+      if (stalled < 4) return;
+      // the page never settles; treat the newest snapshot as the truth
+    }
   }
   pending = null;
   stalled = 0;
 
-  const diff = diffPositions(squares, next);
   if (diff) {
     recordMove(squares, next, diff);
   } else {
     // not one move away: a fresh page mid-game, or a widget that reordered
     // itself. Re-seed rather than follow a position we cannot reach.
-    seedGame(next, game.turn());
+    if (!seedGame(next, game.turn())) {
+      ui.setSource('waiting for a clean board read');
+      return;
+    }
     if (panel) setMoves(panel, sanHistory);
   }
 
@@ -404,7 +432,7 @@ window.addEventListener('chesscoach:turn' as string, () => {
   try {
     game = new Chess(base);
   } catch {
-    game = new Chess(squaresToFen(squares, turnOverride));
+    seedGame(squares, turnOverride);
   }
   sanHistory = [];
   if (panel) setMoves(panel, sanHistory);
@@ -416,7 +444,14 @@ window.addEventListener('chesscoach:turn' as string, () => {
 });
 
 // a single scan, without resetting the tracked game
-window.addEventListener('chesscoach:scan' as string, () => readBoard());
+window.addEventListener('chesscoach:scan' as string, () => {
+  // a DOM we do not expect must not take the analyzer down for good
+  try {
+    readBoard();
+  } catch (error) {
+    console.error('[chess coach] read failed', error);
+  }
+});
 
 window.addEventListener('chesscoach:rescan' as string, () => {
   squares = new Array(64).fill('');

@@ -262,7 +262,11 @@ export function createPanel(): PanelHandles {
     },
     setResult(result) {
       clearArrows();
+      // which position this answer belongs to — visible for debugging, and the
+      // guard against showing a stale move after the board has moved on
+      if (result?.fen) panel.dataset.fen = result.fen;
       if (!result) {
+        delete panel.dataset.fen;
         bestSan.textContent = '—';
         bestEval.textContent = '';
         bestEval.className = 'eval';
