@@ -49,12 +49,23 @@ async function section(name: string, body: () => Promise<void>): Promise<void> {
   }
 }
 
-/** Waits until `predicate` is true, polling, then returns whether it happened. */
-async function eventually(predicate: () => boolean, timeoutMs: number, stepMs = 150): Promise<boolean> {
+/**
+ * Waits until `predicate` is true, polling, then returns whether it happened.
+ * `tick` runs on every poll — pass the page's `scan` when waiting for an
+ * analysis, because the scanner only trusts a changed board once it has seen it
+ * twice, and jsdom never fires the content script's own 500ms interval
+ * (`document.hidden` is true there). On a real page that interval is the tick.
+ */
+async function eventually(
+  predicate: () => boolean,
+  timeoutMs: number,
+  tick?: () => void,
+): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (predicate()) return true;
-    await new Promise((resolve) => setTimeout(resolve, stepMs));
+    tick?.();
+    await new Promise((resolve) => setTimeout(resolve, 150));
   }
   return predicate();
 }
@@ -180,7 +191,11 @@ await section('loads on a game page', async () => {
   const start = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
   const page = makePage(start);
   // poll instead of a fixed sleep: CI runners are slower than a laptop
-  const answered = await eventually(() => page.text('#cc-coach .best .san') !== '' && page.text('#cc-coach .best .san') !== '—', 20000);
+  const answered = await eventually(
+    () => page.text('#cc-coach .best .san') !== '' && page.text('#cc-coach .best .san') !== '—',
+    20000,
+    () => page.scan(),
+  );
   expect('engine answered within 20s', answered, page.text('#cc-coach .best .san'));
 
   expect('panel is injected', !!page.window.document.getElementById('cc-coach'));
@@ -211,21 +226,45 @@ await section('follows a real game, including castling', async () => {
     await page.wait(160);
     page.scan();
   }
-  await page.wait(2500);
+  // moves are tracked synchronously from the repaints; the engine answer is not
+  await eventually(
+    () => {
+      const san = page.text('#cc-coach .best .san');
+      return san !== '' && san !== '—';
+    },
+    20000,
+    () => page.scan(),
+  );
   const moves = page.text('#cc-coach .moves');
   expect('castling was accepted, not rejected', moves.includes('O-O'), moves || '(empty)');
   expect('moves are tracked', moves.includes('Bc4') && moves.includes('Bc5'), moves);
   const best = page.text('#cc-coach .best .san');
-  expect('black gets an answer', best !== '' && best !== '—', best);
+  const status = Array.from(page.window.document.querySelectorAll('#cc-coach .pill, #cc-coach .tiny'))
+    .map((node) => node.textContent ?? '')
+    .join(' / ');
+  expect('black gets an answer', best !== '' && best !== '—', `${best} | ${status}`);
 });
 
 await section('the turn can be corrected by hand', async () => {
   const fen = 'r1bqk1nr/pppp1ppp/2n5/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQ1RK1 b kq - 4 4';
   const page = makePage(fen);
-  await page.wait(3000);
+  const answered = () => {
+    const san = page.text('#cc-coach .best .san');
+    return san !== '' && san !== '—';
+  };
+  await eventually(answered, 20000, () => page.scan());
   expect('assumes white when the page is silent', page.text('#cc-turn') === 'White to move');
   page.window.document.getElementById('cc-turn')?.dispatchEvent(new page.window.MouseEvent('click', { bubbles: true }));
-  await page.wait(3000);
+  // wait for the black analysis to replace the white one, not for a duration
+  const firstEval = page.text('#cc-coach .best .eval');
+  await eventually(
+    () => {
+      const evaluation = page.text('#cc-coach .best .eval');
+      return evaluation !== firstEval || /^-/.test(evaluation);
+    },
+    20000,
+    () => page.scan(),
+  );
   expect('toggles to black', page.text('#cc-turn') === 'Black to move');
   // Stockfish's own answer for black here is Be7/Nf6/d6 in the -1.4 range
   const san = page.text('#cc-coach .best .san');
@@ -238,7 +277,7 @@ await section('the turn can be corrected by hand', async () => {
 
 await section('pauses and resumes', async () => {
   const page = makePage('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1');
-  await page.wait(2000);
+  await page.wait(2000); // pause must work even while the engine is thinking
   const toggle = page.window.document.getElementById('cc-toggle');
   toggle?.dispatchEvent(new page.window.MouseEvent('click', { bubbles: true }));
   expect('paused', page.text('#cc-coach .pill') === 'paused', page.text('#cc-coach .pill'));

@@ -89,6 +89,7 @@ function seedGame(next: string[], turn: 'w' | 'b' = 'w'): void {
 let scanTimer: number | undefined;
 let searchSeq = 0;
 let busy = false;
+let queuedFen = ''; // newest position seen while a search was running
 let requestedFen = ''; // the position the loop wants scored
 let lastFen = ''; // the position last painted
 let lastResult: SearchResult | null = null;
@@ -139,7 +140,7 @@ async function startEngine(): Promise<void> {
     engineState = 'ready';
     ui?.setEngine('Stockfish 10 WASM · local, no network');
     ui?.setStatus('watching', 'ok');
-    if (requestedFen) void analyze(requestedFen);
+    if (requestedFen) analyze(requestedFen);
   } catch (error) {
     engineState = 'failed';
     ui?.setEngineFailed(String(error instanceof Error ? error.message : error));
@@ -162,14 +163,34 @@ function tryWrapper(wrapperUrl_: string, stockfishUrl: string): Promise<UciEngin
 /* analysis                                                            */
 /* ------------------------------------------------------------------ */
 
-async function analyze(fen: string): Promise<void> {
+/**
+ * Runs the engine for `fen`, or queues it when a search is already running.
+ *
+ * The board is polled twice a second, and a player who moves quickly can put a
+ * new position on screen while the previous one is still being searched. The
+ * engine only works on one position at a time, so overlapping calls each cancel
+ * the last one and, on a slow machine, the position on screen never gets
+ * answered. Coalescing to the newest FEN keeps the engine busy on the one thing
+ * that matters instead of thrashing between stale positions.
+ */
+function analyze(fen: string): void {
   if (!engine || engineState !== 'ready' || !settings.enabled) return;
   if (fen === lastFen && lastResult) {
     paint(lastResult);
     return;
   }
+  if (busy) {
+    queuedFen = fen;
+    return;
+  }
+  void runSearch(fen);
+}
+
+async function runSearch(fen: string): Promise<void> {
+  if (!engine || engineState !== 'ready' || !settings.enabled) return;
   const seq = ++searchSeq;
   busy = true;
+  queuedFen = '';
   panel?.setStatus('thinking', 'warn');
   try {
     const result = await engine.analyze(fen, {
@@ -185,7 +206,13 @@ async function analyze(fen: string): Promise<void> {
     console.error('[chess coach] analysis failed', error);
     panel?.setStatus('engine error', 'bad');
   } finally {
-    if (seq === searchSeq) busy = false;
+    if (seq === searchSeq) {
+      busy = false;
+      // the board may have moved on while we were thinking
+      const next = queuedFen || (panel ? requestedFen : '');
+      queuedFen = '';
+      if (next && next !== lastFen) analyze(next);
+    }
   }
 }
 
@@ -276,7 +303,11 @@ function analyzeCurrent(): void {
     return;
   }
   requestedFen = fen;
-  void analyze(fen);
+  if (fen === lastFen && lastResult) {
+    paint(lastResult);
+    return;
+  }
+  analyze(fen);
 }
 
 function currentFen(): string {
