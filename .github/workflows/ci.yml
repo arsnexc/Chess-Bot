@@ -44,7 +44,16 @@ jobs:
         run: npm run test:app
 
       - name: Extension suite (fake game page + real Stockfish)
-        run: npm run test:extension
+        run: |
+          set +e
+          npm run test:extension 2>&1 | tee /tmp/extension-test.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            # the run log is not always retrievable; surface the failure where it is readable
+            tail -40 /tmp/extension-test.log | sed 's/^/  /' >&2
+            echo "::error::extension suite failed: $(grep -m5 '^FAIL' /tmp/extension-test.log | tr '\n' ' ')"
+          fi
+          exit "$status"
 
       - name: Sanity check the build output
         run: |
