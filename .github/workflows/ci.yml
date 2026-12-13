@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Typecheck, test, build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Rules suite (chess.js + UCI notation)
+        run: npm test
+
+      - name: Tactics suite (real Stockfish build)
+        run: npm run test:tactics
+
+      - name: Live reader suite (jsdom)
+        run: npm run test:reader
+
+      - name: Build
+        run: npm run build
+
+      - name: Sanity check the build output
+        run: |
+          set -eu
+          for f in dist/index.html dist/engine/stockfish.js dist/reader.js dist/extension/manifest.json; do
+            test -s "$f" || { echo "missing $f"; exit 1; }
+          done
+          echo "engine: $(wc -c < dist/engine/stockfish.js) bytes"
+
+      - name: Upload build
+        uses: actions/upload-artifact@v4
+        with:
+          name: chess-coach-dist-${{ github.sha }}
+          path: dist
+          retention-days: 14

@@ -1,0 +1,118 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to release, e.g. 1.2.0 (default: package.json)'
+        required: false
+        type: string
+      prerelease:
+        description: 'Mark the release as a pre-release'
+        required: false
+        type: boolean
+        default: false
+      command:
+        description: 'Optional shell command to run before the build (owner-only)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      # Escape hatch for "run a command in Actions". Only people who can trigger
+      # this workflow (write access) can set it, and it is skipped when empty.
+      - name: Custom command
+        if: ${{ inputs.command != '' }}
+        run: ${{ inputs.command }}
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Test
+        run: |
+          npm test
+          npm run test:tactics
+          npm run test:reader
+
+      - name: Build
+        run: npm run build
+
+      - name: Work out the version
+        id: version
+        run: |
+          set -eu
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          elif [ -n "${{ inputs.version }}" ]; then
+            VERSION="${{ inputs.version }}"
+          else
+            VERSION="$(node -p "require('./package.json').version")"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+          node -p "'releasing v' + '$VERSION'"
+
+      - name: Package artifacts
+        run: |
+          set -eu
+          VERSION="${{ steps.version.outputs.version }}"
+          mkdir -p out
+          tar -czf "out/chess-coach-${VERSION}.tar.gz" -C dist .
+          cp dist/reader.js "out/chess-coach-reader-${VERSION}.js"
+          (cd dist/extension && zip -qr "../../out/chess-coach-extension-${VERSION}.zip" .)
+          ls -lh out
+
+      - name: Verify the packaged extension loads
+        run: |
+          set -eu
+          cd "$(mktemp -d)"
+          unzip -q "$GITHUB_WORKSPACE/out/chess-coach-extension-${{ steps.version.outputs.version }}.zip"
+          node -e "const m=require('./manifest.json'); if(m.manifest_version!==3) throw new Error('bad manifest'); console.log('manifest ok', m.name, m.version)"
+          test -s reader.js && test -s background.js
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          TAG="${{ steps.version.outputs.tag }}"
+          VERSION="${{ steps.version.outputs.version }}"
+          FLAGS=""
+          if [ "${{ inputs.prerelease }}" = "true" ]; then FLAGS="--prerelease"; fi
+          # create the tag if this run was dispatched rather than triggered by one
+          if ! git rev-parse "$TAG" >/dev/null 2>&1; then
+            git tag -a "$TAG" -m "Chess Coach $VERSION"
+            git push origin "$TAG"
+          fi
+          NOTES="$(mktemp)"
+          sed -e "s/__VERSION__/$VERSION/g" -e "s/__SHA__/${GITHUB_SHA:0:7}/g" \
+            .github/release-notes.md > "$NOTES"
+          cat "$NOTES"
+          gh release create "$TAG" out/* \
+            --title "Chess Coach $VERSION" \
+            --notes-file "$NOTES" \
+            $FLAGS
