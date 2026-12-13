@@ -11,8 +11,14 @@ import {
   squaresToFen,
   type DomDocument,
 } from '../live/reader';
-import { UciEngine, type SearchResult } from '../sf/uci';
+import type { EngineInfo, SearchResult } from '../sf/uci';
 import { createPanel, setMoves, type PanelHandles } from './panel';
+
+/** A message from the offscreen engine host (see src/extension/offscreen.ts). */
+type EngineReply =
+  | { type: 'cc:progress'; id: number; info?: EngineInfo }
+  | { type: 'cc:result'; id: number; result: SearchResult }
+  | { type: 'cc:failed'; id: number; message?: string };
 
 interface Settings {
   enabled: boolean;
@@ -26,11 +32,9 @@ interface Settings {
 const DEFAULTS: Settings = { enabled: true, showArrows: true, depth: 18, timeMs: 1200, mode: 'panel' };
 const STORE_KEY = 'chesscoach.settings';
 
-const engineUrl = chrome.runtime.getURL('engine/stockfish.js');
-const wrapperUrl = chrome.runtime.getURL('wrapper.js');
-
-let engine: UciEngine | null = null;
 let engineState: 'idle' | 'starting' | 'ready' | 'failed' = 'idle';
+/** the search we are waiting for, if any */
+let pendingSearch: { id: number; fen: string } | null = null;
 let settings: Settings = DEFAULTS;
 let panel: PanelHandles | null = null;
 
@@ -122,49 +126,66 @@ function ensurePanel(): PanelHandles | null {
 /* engine                                                              */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Asks the extension for the engine host and starts it.
+ *
+ * A content script lives in the page's world, and MV3 pages cannot construct a
+ * Worker from a chrome-extension:// URL. Both the direct attempt and the
+ * "inject a wrapper into the page" fallback failed on real sites with
+ *
+ *   Failed to construct 'Worker': Script at
+ *   'chrome-extension://…/wrapper.js' cannot be accessed from origin
+ *   'https://donutsurge.com'
+ *
+ * so the engine now runs in an offscreen document — extension origin, no
+ * restriction — and this script talks to it over chrome.runtime messaging.
+ */
 async function startEngine(): Promise<void> {
   if (engineState === 'starting' || engineState === 'ready') return;
   engineState = 'starting';
   const ui = ensurePanel();
   try {
-    // Direct path: the content script spawns the worker. Where the page's CSP
-    // allows it (chrome-extension: worker URLs are usually permitted for
-    // content scripts) this is the cleanest.
-    engine = await tryDirect(engineUrl);
-  } catch {
-    // Fallback for strict CSP: inject the wrapper into the page, which may
-    // spawn the worker from its own origin.
-    try {
-      engine = await tryWrapper(wrapperUrl, engineUrl);
-    } catch (error) {
-      engineState = 'failed';
-      ui?.setEngineFailed(String(error instanceof Error ? error.message : error));
-      ui?.setStatus('no engine', 'bad');
-      return;
-    }
-  }
-  try {
-    await engine.init();
+    const host = (await requestOffscreen()) as { ok?: boolean; error?: string } | undefined;
+    if (!host?.ok) throw new Error(host?.error || 'the engine host did not start');
+    // Deliberately not waiting for the engine itself here: the first warm-up
+    // compiles ~1.5MB of WASM, which takes a moment on a cold start and must not
+    // be mistaken for a failure. The first search reports a real engine problem
+    // through cc:failed, and the panel shows that.
     engineState = 'ready';
     ui?.setEngine('Stockfish 10 WASM · local, no network');
     ui?.setStatus('watching', 'ok');
     if (requestedFen) analyze(requestedFen);
   } catch (error) {
     engineState = 'failed';
-    ui?.setEngineFailed(String(error instanceof Error ? error.message : error));
-    ui?.setStatus('engine error', 'bad');
+    ui?.setEngineFailed(explainEngineFailure(error));
+    ui?.setStatus('no engine', 'bad');
   }
 }
 
-function tryDirect(url: string): Promise<UciEngine> {
-  const instance = new UciEngine(url);
-  // UciEngine.init() reports problems through its own waiters; a construction
-  // failure (CSP) throws synchronously, which the caller catches.
-  return Promise.resolve(instance);
+/** Turns a messaging failure into something a user can act on. */
+function explainEngineFailure(error: unknown): string {
+  const text = String(error instanceof Error ? error.message : error);
+  if (/receiving end does not exist|Could not establish connection/i.test(text)) {
+    return 'the extension was updated — reload this page to reconnect';
+  }
+  if (/Cannot access|chrome:\/\//i.test(text)) {
+    return 'open a normal http(s) page; browser pages do not allow extensions';
+  }
+  return text;
 }
 
-function tryWrapper(wrapperUrl_: string, stockfishUrl: string): Promise<UciEngine> {
-  return UciEngine.fromWrapper(wrapperUrl_, stockfishUrl, '');
+/** message the service worker; resolves to undefined when nothing is listening */
+function sendToWorker(message: Record<string, unknown>): Promise<unknown> {
+  try {
+    const result = chrome.runtime.sendMessage(message) as Promise<unknown> | undefined;
+    return Promise.resolve(result).catch(() => undefined);
+  } catch {
+    return Promise.resolve(undefined);
+  }
+}
+
+function requestOffscreen(): Promise<unknown> {
+  return sendToWorker({ type: 'chesscoach:offscreen' });
 }
 
 /* ------------------------------------------------------------------ */
@@ -182,7 +203,7 @@ function tryWrapper(wrapperUrl_: string, stockfishUrl: string): Promise<UciEngin
  * that matters instead of thrashing between stale positions.
  */
 function analyze(fen: string): void {
-  if (!engine || engineState !== 'ready' || !settings.enabled) return;
+  if (engineState !== 'ready' || !settings.enabled) return;
   if (fen === lastFen && lastResult) {
     paint(lastResult);
     return;
@@ -195,41 +216,73 @@ function analyze(fen: string): void {
 }
 
 async function runSearch(fen: string): Promise<void> {
-  if (!engine || engineState !== 'ready' || !settings.enabled) return;
+  if (engineState !== 'ready' || !settings.enabled) return;
   const seq = ++searchSeq;
+  const id = seq;
   busy = true;
   queuedFen = '';
   panel?.setStatus('thinking', 'warn');
+  pendingSearch = { id, fen };
   try {
-    const result = await engine.analyze(fen, {
+    const accepted = await sendToWorker({
+      type: 'cc:analyze',
+      id,
+      fen,
       depth: settings.depth,
       timeMs: settings.timeMs,
       multipv: 3,
     });
-    if (seq !== searchSeq) return;
-    // A search that produced nothing (a timeout, an engine that was restarted
-    // under us) must not be remembered as the answer for this position: it
-    // would be repainted forever instead of retried.
+    if (!accepted) throw new Error('the engine host is not reachable');
+    // the result arrives through onEngineMessage; runSearch only starts it
+  } catch (error) {
+    if (seq === searchSeq) {
+      console.error('[chess coach] could not ask the engine', error);
+      panel?.setStatus(explainEngineFailure(error), 'bad');
+      pendingSearch = null;
+      busy = false;
+    }
+  }
+}
+
+/** Handles a reply from the offscreen engine host. */
+function onEngineMessage(message: EngineReply): boolean {
+  if (!pendingSearch || message?.id !== pendingSearch.id) return false;
+
+  if (message.type === 'cc:progress') {
+    const best = message.info?.lines?.[0];
+    if (best) panel?.setThinking({ depth: message.info?.depth ?? 0, score: best.score, mate: best.mate });
+    return true;
+  }
+
+  const { fen } = pendingSearch;
+  const seq = searchSeq;
+  pendingSearch = null;
+
+  if (message.type === 'cc:failed') {
+    console.error('[chess coach] analysis failed', message.message);
+    panel?.setStatus(explainEngineFailure(message.message), 'bad');
+  } else if (message.type === 'cc:result') {
+    const result = message.result;
+    // A search that produced nothing must not be remembered as the answer for
+    // this position: it would be repainted forever instead of retried.
     if (!result.best && !result.gameOver) {
       panel?.setStatus('engine did not answer — retrying', 'warn');
       queuedFen = fen;
-      return;
-    }
-    lastFen = fen;
-    lastResult = result;
-    paint(result);
-  } catch (error) {
-    console.error('[chess coach] analysis failed', error);
-    panel?.setStatus('engine error', 'bad');
-  } finally {
-    if (seq === searchSeq) {
-      busy = false;
-      // the board may have moved on while we were thinking
-      const next = queuedFen || (panel ? requestedFen : '');
-      queuedFen = '';
-      if (next && next !== lastFen) analyze(next);
+    } else {
+      lastFen = fen;
+      lastResult = result;
+      paint(result);
     }
   }
+
+  if (seq === searchSeq) {
+    busy = false;
+    // the board may have moved on while we were thinking
+    const next = queuedFen || (panel ? requestedFen : '');
+    queuedFen = '';
+    if (next && next !== lastFen) analyze(next);
+  }
+  return true;
 }
 
 function paint(result: SearchResult): void {
@@ -415,9 +468,10 @@ function applyEnabled(next: boolean): void {
   if (next) readBoard();
 }
 
-// toolbar button from the service worker
+// toolbar button from the service worker, and results from the engine host
 chrome.runtime?.onMessage?.addListener((message: { type?: string }) => {
   if (message?.type === 'chesscoach:toggle') applyEnabled(!settings.enabled);
+  else onEngineMessage(message as EngineReply);
 });
 
 window.addEventListener('chesscoach:replay' as string, () => {

@@ -5,13 +5,25 @@
 //   npm run build:extension && npm run test:extension
 
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
-import { createContext, runInContext } from 'node:vm';
+import { createContext, runInContext, Script } from 'node:vm';
 import { Worker as NodeWorker } from 'node:worker_threads';
 import { JSDOM } from 'jsdom';
 import { Chess } from 'chess.js';
 import { diffPositions, readBoardFromDocument } from '../live/reader';
 
 const EXT = 'dist/extension';
+
+/** chrome.runtime.onMessage handlers installed by the service worker. */
+type RuntimeListener = (message: unknown, sender?: unknown, respond?: (reply: unknown) => void) => unknown;
+type WorkerHandler = (message: { type?: string }, sender: unknown, respond: (reply: unknown) => void) => unknown;
+
+// One extension runtime for the whole suite, shared by every simulated page:
+// the service worker, its offscreen engine document and the content scripts all
+// talk over the same chrome.runtime, so a single set of registries models it.
+// (Each makePage() used to build its own, and messages went nowhere.)
+const workerMessageHandlers: WorkerHandler[] = [];
+const pageListeners: RuntimeListener[] = [];
+const hostListeners: RuntimeListener[] = [];
 
 /** The parts of an MV3 manifest this suite inspects. */
 interface Manifest {
@@ -133,43 +145,49 @@ interface Page {
   repaint: (fen: string) => void;
 }
 
-function makePage(startFen: string): Page {
-  const dom = new JSDOM(`<!doctype html><body><div id="board">${boardHtml(startFen)}</div></body>`, {
-    url: 'https://donutsurge.com/games/chess?table=test',
-    runScripts: 'outside-only',
-    pretendToBeVisual: true,
-  });
-  const { window } = dom;
+// ---------------------------------------------------------------------------
+// The extension runtime: one service worker, one offscreen engine document.
+//
+// A content script cannot create a Worker from a chrome-extension:// URL, so the
+// real offscreen script owns the engine and messages are routed between the page
+// and the host the way chrome.runtime does. The runtime lives for the whole
+// suite, like a browser session; each makePage() adds one page and one content
+// script, and drops the previous page's listener.
+// ---------------------------------------------------------------------------
+// chrome.runtime.sendMessage, as a test: see the note inside.
+function route(from: 'page' | 'host'): (message: unknown) => Promise<unknown> {
+  // chrome.runtime.sendMessage from the page reaches *every* extension
+  // context: the service worker and any open extension page (the offscreen
+  // engine host here). Whichever answers first wins. Read the registries at
+  // send time — they are filled in as scripts load, and a broadcast must not
+  // be frozen to whichever listeners existed when the shim was built.
+  return (message) =>
+    new Promise((resolve) => {
+      // Resolve the audience *now*, not when this shim was built: the shims are
+      // created before the scripts they serve have registered anything.
+      const target = from === 'page' ? [...workerMessageHandlers, ...hostListeners] : [...pageListeners];
+      let replied = false;
+      const respond = (reply: unknown) => {
+        if (replied) return;
+        replied = true;
+        resolve(reply);
+      };
+      for (const listener of [...target]) {
+        listener(message as { type?: string }, { tab: { id: 1 } }, respond);
+      }
+      setTimeout(() => respond(undefined), 1500);
+    });
+}
 
-  // chrome.* shim: the extension API surface the content script touches.
-  // Start with a shallow, short search: these checks are about reading the
-  // board and tracking the game, and a full-strength search makes the suite
-  // depend on how fast the machine is.
-  const store: Record<string, unknown> = {
-    'chesscoach.settings': { enabled: true, showArrows: true, depth: 10, timeMs: 300, mode: 'panel' },
-  };
-  (window as unknown as { chrome: unknown }).chrome = {
-    runtime: {
-      getURL: (path: string) => `chrome-extension://test/${path}`,
-      onMessage: { addListener: () => {} },
-      onInstalled: { addListener: () => {} },
-      sendMessage: async () => {},
-    },
-    storage: {
-      local: {
-        get: async (keys: string[]) => Object.fromEntries(keys.map((key) => [key, store[key]])),
-        set: async (values: Record<string, unknown>) => Object.assign(store, values),
-      },
-    },
-  };
-
-  // Stockfish hosted by a Node worker with the Web Worker globals stubbed
-  window.Worker = class {
+function startRuntime(): void {
+  // Node worker running the real Stockfish build
+  class StockfishWorker {
     private worker: NodeWorker;
     onmessage: ((event: { data: unknown }) => void) | null = null;
     onerror: ((error: unknown) => void) | null = null;
 
     constructor() {
+
       this.worker = new NodeWorker(
         `
         const { parentPort } = require('worker_threads');
@@ -193,11 +211,134 @@ function makePage(startFen: string): Page {
     terminate() {
       void this.worker.terminate();
     }
-  } as unknown as typeof Worker;
+  }
+
+  /**
+   * chrome.runtime.sendMessage, for a test: the message goes to every listener
+   * except the ones on the sending side, and whatever any of them replies wins.
+   * Replies are asynchronous (the service worker awaits getContexts), so "nobody
+   * is going to answer" can only be decided on a timer.
+   */
+
+  const hostWindow = new JSDOM('<!doctype html><body></body>', { url: 'chrome-extension://test/offscreen.html', pretendToBeVisual: true }).window;
+  (hostWindow as unknown as { Worker: unknown }).Worker = StockfishWorker;
+  (hostWindow as never as { chrome: unknown }).chrome = {
+    runtime: {
+      getURL: (path: string) => `chrome-extension://test/${path}`,
+      onMessage: { addListener: (listener: never) => void hostListeners.push(listener) },
+      // the host reports results to whoever is listening in the page
+      sendMessage: route('host'),
+    },
+  };
+  // An offscreen document has chrome.* on it. Evaluating it inside the JSDOM
+  // window would leave `chrome` unresolved, because the shim above was hung on
+  // the window object and the script is evaluated from this module.
+  // `new Worker(...)` inside the page resolves against that page's global, so
+  // the host context needs Worker (and the timers UciEngine uses) on it.
+  const hostSandbox: Record<string, unknown> = {
+    window: hostWindow,
+    document: hostWindow.document,
+    Worker: StockfishWorker,
+    setTimeout,
+    clearTimeout,
+    performance,
+    console,
+    // `new Worker` inside UciEngine resolves against this context's global, and
+    // so does everything the engine posts back through
+    chrome: (hostWindow as never as { chrome: unknown }).chrome,
+  };
+  runInContext(readFileSync(`${EXT}/offscreen.js`, 'utf8'), createContext(hostSandbox), {
+    filename: 'offscreen.js',
+  });
+}
+
+let runtimeStarted = false;
+
+/**
+ * A game page with the built content script running in it, plus the chrome API
+ * surface that script touches. The extension runtime is shared, so this models
+ * one tab in an existing browser session.
+ */
+async function makePage(startFen: string): Promise<Page> {
+  if (!runtimeStarted) {
+    runtimeStarted = true;
+    startRuntime();
+  }
+  // the tab that was open before is gone; its content script must not receive
+  // results for a page nobody is looking at. The engine host lives on: in a
+  // browser the offscreen document survives tab reloads, and that is exactly
+  // what makes the warm-up expensive once instead of on every navigation.
+  pageListeners.length = 0;
+
+  const dom = new JSDOM(`<!doctype html><body><div id="board">${boardHtml(startFen)}</div></body>`, {
+    url: 'https://donutsurge.com/games/chess?table=test',
+    runScripts: 'outside-only',
+    pretendToBeVisual: true,
+  });
+  const { window } = dom;
+
+  // these checks are about reading the board and tracking the game, so keep the
+  // search shallow and short: a full-strength search would make the suite depend
+  // on how fast the machine is
+  const store: Record<string, unknown> = {
+    'chesscoach.settings': { enabled: true, showArrows: true, depth: 10, timeMs: 300, mode: 'panel' },
+  };
+  (window as unknown as { chrome: unknown }).chrome = {
+    runtime: {
+      getURL: (path: string) => `chrome-extension://test/${path}`,
+      onMessage: { addListener: (listener: never) => void pageListeners.push(listener) },
+      sendMessage: route('page'),
+    },
+    storage: {
+      local: {
+        get: async (keys: string[]) => Object.fromEntries(keys.map((key) => [key, store[key]])),
+        set: async (values: Record<string, unknown>) => Object.assign(store, values),
+      },
+    },
+  };
 
   window.setInterval = ((fn: () => void, ms: number) => setInterval(fn, ms)) as unknown as typeof setInterval;
 
-  window.eval(readFileSync(`${EXT}/content.js`, 'utf8'));
+  // Load the content script into a context that has `chrome` on it. That is what
+  // a browser does; evaluating it inside this module would leave `chrome`
+  // unresolved (it is not a global here) and the script would die on load.
+  const pageSandbox: Record<string, unknown> = {
+    window,
+    document: window.document,
+    chrome: (window as never as { chrome: unknown }).chrome,
+    // whatever the panel and the scanner reach for on the page
+    CustomEvent: window.CustomEvent,
+    MouseEvent: window.MouseEvent,
+    HTMLElement: window.HTMLElement,
+    Node: window.Node,
+    SVGElement: window.SVGElement,
+    setInterval,
+    clearInterval,
+    setTimeout,
+    clearTimeout,
+    performance,
+    console,
+  };
+  runInContext(readFileSync(`${EXT}/content.js`, 'utf8'), createContext(pageSandbox), {
+    filename: 'content.js',
+  });
+
+
+  // The content script must reach the engine over chrome.runtime, never by
+  // constructing a Worker itself: a page origin is not allowed to load a
+  // chrome-extension:// worker, which is exactly how the panel failed on a real
+  // site with "cannot be accessed from origin".
+  window.Worker = class {
+    constructor() {
+      throw new Error("Failed to construct 'Worker': cannot be accessed from origin");
+    }
+  } as never as typeof Worker;
+
+  // boot() is async (it loads settings first), so the panel is not there the
+  // instant the script is evaluated
+  for (let attempt = 0; attempt < 100 && !window.document.getElementById('cc-coach'); attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
 
   return {
     window,
@@ -212,17 +353,6 @@ function makePage(startFen: string): Page {
     },
   };
 }
-
-// ---------------------------------------------------------------------------
-// Would Chrome accept this folder?
-//
-// This section exists because it did not: background.js once shipped as
-// TypeScript copied straight out of public/, so "Load unpacked" failed with
-// "Uncaught SyntaxError: Unexpected token ':'" and the toolbar button was dead.
-// Nothing executed the worker or looked at the manifest, so every other check
-// passed while the extension was unusable. These checks run before any of the
-// behavioural ones.
-// ---------------------------------------------------------------------------
 
 await section('is a loadable extension', async () => {
   const manifestPath = `${EXT}/manifest.json`;
@@ -260,8 +390,10 @@ await section('is a loadable extension', async () => {
   for (const script of scripts) {
     const source = readFileSync(`${EXT}/${script}`, 'utf8');
     try {
-      // parse without executing, and without treating this as a module
-      new Function(source);
+      // parse without executing it, via the vm's own parser: `new Function`
+      // cannot see this module's scope and would choke on the script's own
+      // references, and it would also refuse ES module syntax
+      new Script(source);
     } catch (error) {
       broken.push(`${script}: ${(error as Error).message}`);
     }
@@ -273,8 +405,11 @@ await section('is a loadable extension', async () => {
   // load, or that never wires the toolbar button, is broken even though the
   // page panel would look fine.
   const workerSource = readFileSync(`${EXT}/${manifest.background?.service_worker ?? 'background.js'}`, 'utf8');
-  const listeners = { action: 0, message: 0, installed: 0 };
+  const listeners = { action: 0, message: 0, installed: 0, startup: 0 };
+
   const icons: string[] = [];
+  const offscreenRequests: { url?: string; reasons?: string[]; justification?: string }[] = [];
+  let contextsChecked = 0;
   const sandbox = {
     console,
     chrome: {
@@ -283,37 +418,79 @@ await section('is a loadable extension', async () => {
         setIcon: ({ path }: { path: string }) => void icons.push(path),
       },
       runtime: {
-        onMessage: { addListener: () => void listeners.message++ },
+        getURL: (path: string) => `chrome-extension://test/${path}`,
+        getContexts: async () => {
+          contextsChecked++;
+          return [];
+        },
+        onMessage: {
+          addListener: (handler: WorkerHandler) => {
+            listeners.message++;
+            workerMessageHandlers.push(handler);
+          },
+        },
         onInstalled: { addListener: () => void listeners.installed++ },
+        onStartup: { addListener: () => void listeners.startup++ },
         openOptionsPage: async () => {},
+      },
+      offscreen: {
+        Reason: { WORKERS: 'WORKERS' },
+        createDocument: async (options: { url?: string; reasons?: string[]; justification?: string }) => {
+          offscreenRequests.push(options);
+        },
       },
       tabs: { sendMessage: async () => {} },
     },
   };
   let workerError = '';
   try {
-    runInContext(workerSource, createContext(sandbox), { filename: 'background.js' });
+    runInContext(workerSource, createContext(sandbox), { filename: "background.js" });
+    (sandbox as { __ok?: boolean }).__ok = true;
   } catch (error) {
     workerError = String(error);
   }
   expect('the service worker runs', workerError === '', workerError.slice(0, 160));
   expect(
     'the service worker wires the toolbar and message handlers',
-    listeners.action === 1 && listeners.message === 1 && listeners.installed === 1,
+    listeners.action === 1 && listeners.message === 2 && listeners.installed === 1 && listeners.startup === 1,
     JSON.stringify(listeners)
   );
+
+  // The engine used to be started by the content script with
+  // `new Worker(chrome.runtime.getURL(...))`, which every browser refuses for a
+  // page origin. The worker must own an offscreen document instead, and it must
+  // ask for the WORKERS reason or Chrome will not let the page spawn the engine.
+  // The host is created lazily, when the first tab asks for it — creating an
+  // offscreen document on every browser start would be rude. Ask the way the
+  // content script does.
+  const reply = await new Promise<{ ok?: boolean }>((resolve) => {
+    const handler = workerMessageHandlers.find((candidate) =>
+      candidate({ type: 'chesscoach:offscreen' }, {}, resolve as (value: unknown) => void)
+    );
+    if (!handler) resolve({ ok: false });
+  });
+  const created = offscreenRequests[0];
+  expect('the offscreen request is answered', reply?.ok === true, JSON.stringify(reply));
+  expect('starts an offscreen document', offscreenRequests.length === 1, JSON.stringify(offscreenRequests.map((r) => r.url)));
+  expect('the offscreen document is the engine host', created?.url === 'offscreen.html', String(created?.url));
+  expect('it declares the WORKERS reason', created?.reasons?.includes('WORKERS') === true, JSON.stringify(created?.reasons));
+  expect('it explains itself, as Chrome requires', (created?.justification ?? '').length > 20, created?.justification ?? '');
 });
 
 await section('loads on a game page', async () => {
   const start = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
-  const page = makePage(start);
-  // poll instead of a fixed sleep: CI runners are slower than a laptop
-  const answered = await eventually(
-    () => page.text('#cc-coach .best .san') !== '' && page.text('#cc-coach .best .san') !== '—',
-    20000,
-    () => page.scan(),
-  );
-  expect('engine answered within 20s', answered, page.text('#cc-coach .best .san'));
+  const page = await makePage(start);
+  // Wait with a *fixed* interval, not back-to-back scans: the offscreen host
+  // accepts one analysis at a time, so hammering it with new FENs keeps the
+  // engine restarting before any search can finish.
+  for (let tick = 0; tick < 120 && page.text('#cc-coach .best .san') === '—'; tick++) {
+    await page.wait(250);
+    page.scan();
+  }
+  // give the paint a moment: the result arrives on a message callback
+  await eventually(() => page.text('#cc-coach .best .san') !== '—', 2000);
+  const answered = page.text('#cc-coach .best .san') !== '—';
+  expect('engine answered within 30s', answered, page.text('#cc-coach .best .san'));
 
   expect('panel is injected', !!page.window.document.getElementById('cc-coach'));
   expect('board copy drawn', page.window.document.querySelectorAll('#cc-coach .mini .sq').length === 64);
@@ -323,7 +500,7 @@ await section('loads on a game page', async () => {
     .map((node) => node.textContent ?? '')
     .join(' | ');
   expect('board was found', /reading|depth \d+/.test(sourceText), sourceText);
-  expect('engine started', !page.text('#cc-coach .warnbox').includes('could not start'));
+  expect('engine started', !page.text('#cc-coach .warnbox').includes('could not start'), page.text('#cc-coach .warnbox').replace(/\s+/g, ' ').slice(0, 300));
   const best = page.text('#cc-coach .best .san');
   expect('a best move is shown', best !== '' && best !== '—', best);
   const alternatives = page.window.document.querySelectorAll('#cc-coach .alt').length;
@@ -332,7 +509,7 @@ await section('loads on a game page', async () => {
 });
 
 await section('follows a real game, including castling', async () => {
-  const page = makePage('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1');
+  const page = await makePage('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1');
   // Give the scanner the same two looks the real page's poll gives it before
   // the first move: this section is about move tracking from a known start, so
   // it must begin from the opening position, not from wherever a repaint
@@ -384,7 +561,7 @@ await section('follows a real game, including castling', async () => {
 
 await section('the turn can be corrected by hand', async () => {
   const fen = 'r1bqk1nr/pppp1ppp/2n5/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQ1RK1 b kq - 4 4';
-  const page = makePage(fen);
+  const page = await makePage(fen);
   const answered = () => {
     const san = page.text('#cc-coach .best .san');
     return san !== '' && san !== '—';
@@ -413,7 +590,7 @@ await section('the turn can be corrected by hand', async () => {
 });
 
 await section('pauses and resumes', async () => {
-  const page = makePage('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1');
+  const page = await makePage('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1');
   await page.wait(2000); // pause must work even while the engine is thinking
   const toggle = page.window.document.getElementById('cc-toggle');
   toggle?.dispatchEvent(new page.window.MouseEvent('click', { bubbles: true }));

@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Chess Coach engine host</title>
+  </head>
+  <body>
+    <!--
+      Hidden page that runs the analyzer's engine. It exists because a content
+      script cannot start a Worker from a chrome-extension:// URL; this page is
+      in the extension's own origin, so it can. See src/extension/offscreen.ts.
+    -->
+    <script src="offscreen.js"></script>
+  </body>
+</html>

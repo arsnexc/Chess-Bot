@@ -4,7 +4,8 @@
 //     manifest.json        copied from public/, version synced from package.json
 //     background.js        service worker (toolbar pause/resume, options)
 //     content.js           board reading + engine + panel, bundled
-//     wrapper.js           engine shim for pages whose CSP blocks nested workers
+//     offscreen.html/js    the engine host: only an extension-origin document
+//                          may start a worker from a chrome-extension:// URL
 //     options.html/js      settings page
 //     engine/stockfish.js  the Stockfish build, hosted by the extension so the
 //                          page never has to load anything from the network
@@ -32,9 +33,9 @@ await mkdir(resolve(outDir, 'engine'), { recursive: true });
 await build({
   entryPoints: {
     content: resolve(root, 'src/extension/content.ts'),
-    wrapper: resolve(root, 'src/extension/wrapper.ts'),
     options: resolve(root, 'src/extension/options.ts'),
     background: resolve(root, 'src/extension/background.ts'),
+    offscreen: resolve(root, 'src/extension/offscreen.ts'),
   },
   outdir: outDir,
   bundle: true,
@@ -59,6 +60,7 @@ const manifest = JSON.parse(await readFile(resolve(root, 'public/manifest.json')
 manifest.version = pkg.version;
 await writeFile(resolve(outDir, 'manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
 await copyFile(resolve(root, 'public/options.html'), resolve(outDir, 'options.html'));
+await copyFile(resolve(root, 'public/offscreen.html'), resolve(outDir, 'offscreen.html'));
 
 // if the standalone reader has been built, ship it too: some users want the
 // app's relay view alongside the on-page analyzer
