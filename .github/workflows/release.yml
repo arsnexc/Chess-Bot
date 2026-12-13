@@ -100,6 +100,12 @@ jobs:
             test -s "$f" || { echo "missing $f"; exit 1; }
           done
           node -e "const m=require('./chess-coach-extension/manifest.json'); const js=m.content_scripts[0].js; if(!js.includes('content.js')) throw new Error('content script not wired');"
+          # every script in the zip must parse: a service worker with TypeScript
+          # in it shipped once and Chrome refused the whole extension with
+          # "Uncaught SyntaxError: Unexpected token ':'"
+          for f in chess-coach-extension/*.js chess-coach-extension/engine/*.js; do
+            node --check "$f" || { echo "not valid JavaScript: $f"; exit 1; }
+          done
           echo "extension verified"
 
       - name: Create the release
