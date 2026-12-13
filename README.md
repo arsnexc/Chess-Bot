@@ -86,7 +86,8 @@ npm run build && npm run serve
 ```
 
 `npm run dev` starts Vite on `:5173` and the relay on `:8787`; the app reaches the relay
-through the `/bridge` proxy (`server/relay.mjs`). `npm run serve` serves the built app on
+through the `/bridge` proxy (`server/relay.mjs`). In dev the app also serves `/reader.js`
+from `dist/reader.js` (building it on demand), so the console one-liner works locally. `npm run serve` serves the built app on
 `:4173` and the relay on `:8787` from a single process (`server/bridge.mjs`).
 
 ## How the engine works
