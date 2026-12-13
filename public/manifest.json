@@ -1,10 +1,16 @@
 {
   "manifest_version": 3,
-  "name": "Chess Coach — on-page best move",
-  "version": "1.2.0",
+  "name": "Chess Coach \u2014 on-page best move",
+  "version": "1.3.0",
   "description": "Analyzes the chess board on the page with Stockfish and shows the best move, right there. No app tab, no server.",
-  "permissions": ["storage", "scripting", "activeTab"],
-  "host_permissions": ["<all_urls>"],
+  "permissions": [
+    "storage",
+    "scripting",
+    "activeTab"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
   "background": {
     "service_worker": "background.js"
   },
@@ -24,16 +30,25 @@
   "options_page": "options.html",
   "content_scripts": [
     {
-      "matches": ["<all_urls>"],
-      "js": ["content.js"],
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "content.js"
+      ],
       "run_at": "document_idle",
       "all_frames": false
     }
   ],
   "web_accessible_resources": [
     {
-      "resources": ["engine/stockfish.js", "wrapper.js"],
-      "matches": ["<all_urls>"]
+      "resources": [
+        "engine/stockfish.js",
+        "wrapper.js"
+      ],
+      "matches": [
+        "<all_urls>"
+      ]
     }
   ],
   "content_security_policy": {
