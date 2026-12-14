@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Chess Coach \u2014 on-page best move",
-  "version": "1.3.3",
+  "version": "1.3.4",
   "description": "Analyzes the chess board on the page with Stockfish and shows the best move, right there. No app tab, no server.",
   "permissions": [
     "storage",
