@@ -9,6 +9,7 @@ import {
   boardIsPlausible,
   guessOrientation,
   parsePieceDescriptor,
+  parsePieceGlyph,
   readBoardFromDocument,
   readBoardWithOrientation,
   squaresToFen,
@@ -381,4 +382,101 @@ console.log('\n--- a board surrounded by page furniture ---');
   // a second, unrelated grid of same-sized icons must not win over the real board
   const found = readBoardWithOrientation(docWithLayout(anonymousDivBoard(START, 48)));
   check('a lone board is still read exactly', found.board ? placement(squaresToFen(found.board.squares)) : null, START);
+}
+
+/* ---------------- boards drawn as text ---------------- */
+//
+// The reported page draws its pieces as chess glyphs. Nothing about such an
+// element names the piece: no class, no src, no alt. The glyph is the only clue,
+// and for one whole style of board it is not even enough — both colours use the
+// same filled glyph and CSS paints one side white.
+
+/** Real Unicode chess glyphs, colour carried by the glyph itself. */
+function unicodeBoard(fen: string, squarePx = 44, flip = false): string {
+  const squares = fenToSquares(fen);
+  const GLYPH: Record<string, string> = {
+    K: '\u2654', Q: '\u2655', R: '\u2656', B: '\u2657', N: '\u2658', P: '\u2659',
+    k: '\u265A', q: '\u265B', r: '\u265C', b: '\u265D', n: '\u265E', p: '\u265F',
+  };
+  const parts: string[] = [];
+  for (let sq = 0; sq < 64; sq++) {
+    const piece = squares[sq];
+    if (!piece) continue;
+    const file = sq & 7;
+    const rank = sq >> 3;
+    const col = flip ? 7 - file : file;
+    const row = flip ? rank : 7 - rank;
+    parts.push(
+      `<span style="position:absolute;left:${col * squarePx}px;top:${row * squarePx}px;width:${squarePx}px;height:${squarePx}px">${GLYPH[piece]}</span>`
+    );
+  }
+  // the file letters a real board draws along its bottom edge, which reverse
+  // when the board is turned for the player with the black pieces
+  const files = (flip ? 'hgfedcba' : 'abcdefgh').split('');
+  const coords = files
+    .map(
+      (letter, col) =>
+        `<span style="position:absolute;left:${col * squarePx}px;top:${8 * squarePx}px;width:${squarePx}px;height:${squarePx * 0.4}px">${letter}</span>`
+    )
+    .join('');
+  return `<div style="position:relative;width:${8 * squarePx}px;height:${8.4 * squarePx}px">${parts.join('')}${coords}</div>`;
+}
+
+/**
+ * Every piece is the same filled glyph; CSS colours one side. This is the layout
+ * that defeats "read the glyph", because the glyph says black for both players.
+ */
+function cssColouredGlyphBoard(fen: string, squarePx = 44): string {
+  const squares = fenToSquares(fen);
+  const FILLED: Record<string, string> = {
+    K: '\u265A', Q: '\u265B', R: '\u265C', B: '\u265D', N: '\u265E', P: '\u265F',
+    k: '\u265A', q: '\u265B', r: '\u265C', b: '\u265D', n: '\u265E', p: '\u265F',
+  };
+  const parts: string[] = [];
+  for (let sq = 0; sq < 64; sq++) {
+    const piece = squares[sq];
+    if (!piece) continue;
+    const file = sq & 7;
+    const rank = sq >> 3;
+    const col = file;
+    const row = 7 - rank;
+    const white = piece === piece.toUpperCase();
+    const colour = white ? '#f2f2f2' : '#1b1b1b';
+    parts.push(
+      `<span style="position:absolute;left:${col * squarePx}px;top:${row * squarePx}px;width:${squarePx}px;height:${squarePx}px;color:${colour}">${FILLED[piece]}</span>`
+    );
+  }
+  return `<div style="position:relative;width:${8 * squarePx}px;height:${8 * squarePx}px">${parts.join('')}</div>`;
+}
+
+console.log('\n--- boards drawn as glyphs ---');
+check('a white king glyph is the white king', parsePieceGlyph('\u2654'), { color: 'w', type: 'k' });
+check('a black knight glyph is the black knight', parsePieceGlyph('\u265E'), { color: 'b', type: 'n' });
+check('plain text is not a glyph', parsePieceGlyph('e4'), null);
+{
+  const found = readBoardWithOrientation(docWithLayout(unicodeBoard(START)));
+  check('unicode board: position', found.board ? placement(squaresToFen(found.board.squares)) : null, START);
+  check('unicode board: orientation', found.orientation, 'white');
+}
+{
+  const found = readBoardWithOrientation(docWithLayout(unicodeBoard(MID)));
+  check('unicode board: midgame', found.board ? placement(squaresToFen(found.board.squares)) : null, MID);
+}
+{
+  const found = readBoardWithOrientation(docWithLayout(unicodeBoard(MID, 44, true)));
+  check('unicode board: flipped', found.board ? placement(squaresToFen(found.board.squares)) : null, MID);
+  check('unicode board: flipped orientation', found.orientation, 'black');
+}
+{
+  // one glyph, two colours: only the CSS colour separates the players
+  const found = readBoardWithOrientation(docWithLayout(cssColouredGlyphBoard(START)));
+  const fen = found.board ? placement(squaresToFen(found.board.squares)) : null;
+  check('css-coloured glyphs: white pawns are white', /PPPPPPPP/.test(fen ?? ''), true);
+  check('css-coloured glyphs: black pawns are black', /pppppppp/.test(fen ?? ''), true);
+  check('css-coloured glyphs: position', fen, START);
+}
+{
+  // a page that merely prints chess glyphs in body text is not a board
+  const prose = '<p>Pieces: \u2654 \u2655 \u2656</p>';
+  check('glyphs in prose are not a board', readBoardFromDocument(docWithLayout(prose)), null);
 }

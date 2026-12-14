@@ -119,6 +119,48 @@ const TYPE_WORDS: Record<string, string> = {
   king: 'k',
 };
 
+/**
+ * Chess pieces drawn as text.
+ *
+ * A board can be nothing but a grid of characters: U+2654..U+265F are the
+ * standard chess glyphs, and a site that uses them names its pieces nowhere —
+ * not in a class, not in a src, not in an alt. The glyph *is* the piece. Sites
+ * that draw both colours with the same filled set carry the colour in CSS, so
+ * the colour is read from the computed style when the glyph itself is silent.
+ */
+const GLYPH_PIECES: Record<string, { color: 'w' | 'b'; type: string }> = {
+  '\u2654': { color: 'w', type: 'k' },
+  '\u2655': { color: 'w', type: 'q' },
+  '\u2656': { color: 'w', type: 'r' },
+  '\u2657': { color: 'w', type: 'b' },
+  '\u2658': { color: 'w', type: 'n' },
+  '\u2659': { color: 'w', type: 'p' },
+  '\u265A': { color: 'b', type: 'k' },
+  '\u265B': { color: 'b', type: 'q' },
+  '\u265C': { color: 'b', type: 'r' },
+  '\u265D': { color: 'b', type: 'b' },
+  '\u265E': { color: 'b', type: 'n' },
+  '\u265F': { color: 'b', type: 'p' },
+  // the outline forms used by some fonts for the white set
+  '\u2654\uFE0E': { color: 'w', type: 'k' },
+};
+
+/** The piece a text node draws, if it draws one. */
+export function parsePieceGlyph(text: string): { color: 'w' | 'b'; type: string } | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  for (const ch of trimmed) {
+    const hit = GLYPH_PIECES[ch];
+    if (hit) return hit;
+  }
+  return null;
+}
+
+/** Whether a string draws a chess glyph at all (colour not yet decided). */
+function hasChessGlyph(text: string): boolean {
+  return /[\u2654-\u265F]/.test(text);
+}
+
 /** Reads a piece description out of class names, piece names or img filenames. */
 export function parsePieceDescriptor(text: string): { color: 'w' | 'b'; type: string } | null {
   const t = text.toLowerCase();
@@ -300,6 +342,8 @@ function pageMarkup(root: DomDocument): string {
 interface PageShape {
   /** some element looks like a chess piece */
   pieces: boolean;
+  /** the pieces are drawn as chess glyphs */
+  glyphs: boolean;
   /** a board is drawn as a grid of named squares */
   squareGrid: boolean;
   /** a position might be printed as text */
@@ -338,7 +382,9 @@ function pageShape(root: DomDocument): PageShape {
   if (cached && cached.token === token) return cached.shape;
   const markup = pageMarkup(root);
 
-  const shape: PageShape = { pieces: false, squareGrid: false, textBoard: false };
+  const shape: PageShape = { pieces: false, glyphs: false, squareGrid: false, textBoard: false };
+  // U+2654..U+265F: the standard chess glyphs, wherever in the markup they sit
+  shape.glyphs = /[\u2654-\u265F]/.test(markup);
   shape.squareGrid = /square-[a-h1-8]|class="[^"]*\bboard\b/i.test(markup);
   shape.textBoard = /[prnbqk]{8}|(?:[prnbqk][\s,]+){7}[prnbqk]/i.test(markup);
 
@@ -447,6 +493,89 @@ function pieceFromClasses(el: DomElement): string | null {
   const d = parsePieceDescriptor(cls.join(' '));
   if (!d) return null;
   return d.color === 'w' ? d.type.toUpperCase() : d.type;
+}
+
+/* ------------------------------------------------------------------ */
+/* adapter 6: boards drawn as text                                     */
+/* ------------------------------------------------------------------ */
+//
+// Some boards are a grid of characters. The piece is the glyph, and the element
+// may say nothing else about itself: no class naming the piece, no image, no alt.
+// Two styles are handled:
+//
+//   * the glyph carries the colour — U+2654..U+2659 are white, U+265A..U+265F black
+//   * every piece uses the same filled glyph and CSS colours it instead, which is
+//     how a site gets crisp pieces out of a Unicode font; the computed colour of
+//     the text is the only thing that distinguishes the two sides
+
+/** Splits "color: rgb(238, 238, 238)" into numbers, so lightness can be judged. */
+function cssColorOf(el: DomElement): string {
+  try {
+    const view = (globalThis as unknown as { getComputedStyle?: (e: unknown) => { color?: string } }).getComputedStyle;
+    if (view) {
+      const computed = view(el as unknown as Element);
+      if (computed?.color) return computed.color;
+    }
+  } catch {
+    /* no layout engine, or a detached node */
+  }
+  return el.getAttribute('style') ?? '';
+}
+
+/** The lightness of a CSS colour, 0 (black) to 255 (white). */
+function lightnessOf(css: string): number | null {
+  const rgb = css.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/);
+  if (rgb) return 0.299 * +rgb[1] + 0.587 * +rgb[2] + 0.114 * +rgb[3];
+  const hex = css.match(/#([0-9a-f]{6}|[0-9a-f]{3})\b/i);
+  if (hex) {
+    let value = hex[1];
+    if (value.length === 3) value = value.split('').map((c) => c + c).join('');
+    const n = parseInt(value, 16);
+    return 0.299 * ((n >> 16) & 255) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255);
+  }
+  // a colour word is better than nothing
+  if (/\bwhite\b|\bsilver\b|\b#fff/i.test(css)) return 240;
+  if (/\bblack\b|\bdark/i.test(css)) return 20;
+  return null;
+}
+
+interface GlyphPiece {
+  piece: string;
+  rect: Vec;
+  el: DomElement;
+}
+
+function readGlyphBoard(root: DomDocument, viewport: Vec): LiveBoard | null {
+  if (!pageShape(root).glyphs) return null;
+  const nodes = root.querySelectorAll('*');
+  const maxSize = Math.min(viewport.w, viewport.h) / 3;
+  const found: GlyphPiece[] = [];
+
+  for (let i = 0; i < nodes.length; i++) {
+    const el = nodes[i];
+    const text = (el.textContent ?? '').trim();
+    if (!text || text.length > 2) continue;
+    if (!hasChessGlyph(text)) continue;
+    // the innermost element that holds the glyph is the one with the colour;
+    // a container listing the whole board is not a piece
+    let glyph = '';
+    for (const ch of text) if (GLYPH_PIECES[ch]) glyph = ch;
+    if (!glyph) continue;
+    const rect = rectOf(el);
+    if (!rect || rect.w > maxSize || rect.h > maxSize) continue;
+
+    let color = GLYPH_PIECES[glyph].color;
+    const type = GLYPH_PIECES[glyph].type;
+    // A filled glyph drawn near-white is the white player's. This is what makes
+    // the "one glyph set, coloured by CSS" style readable: the glyph itself says
+    // black, and only the text colour knows better.
+    const lightness = lightnessOf(cssColorOf(el));
+    if (lightness !== null && lightness > 150) color = 'w';
+    const piece = color === 'w' ? type.toUpperCase() : type;
+    found.push({ piece, rect, el });
+  }
+  if (found.length < 3) return null;
+  return assembleGrid(found.map((f) => ({ piece: f.piece, box: f.rect, el: f.el, rect: f.rect })), 'glyphs');
 }
 
 /* ------------------------------------------------------------------ */
@@ -653,33 +782,32 @@ function boardOrigin(piece: Candidate, square: number): { x: number; y: number }
   return null;
 }
 
-function readByGeometry(root: DomDocument, viewport: Vec): LiveBoard | null {
-  // If the page does not draw pieces with an image or a piece-ish class there is
-  // nothing to measure, and scanning every node to find that out is the most
-  // expensive thing this file does. One string test replaces it.
-  if (!pageShape(root).pieces) return null;
-  const pieces = findPieceCandidates(root, viewport);
+/**
+ * Places pieces on the 8x8 grid that holds them.
+ *
+ * Shared by the two adapters that find pieces by where they are rather than what
+ * they are called: the one that measures images and divs, and the one that reads
+ * chess glyphs. Both end up with a list of pieces and boxes, and the grid is the
+ * same arithmetic either way.
+ */
+function assembleGrid(pieces: Candidate[], kind: string): LiveBoard | null {
   if (pieces.length < 3) return null;
   const square = squareSize(pieces);
   if (!square) return null;
 
-  // the board is anchored to its own corner when one can be found, and to the
-  // pieces' bounding box when it cannot
-  let left = Math.min(...pieces.map((p) => p.box.x));
-  let top = Math.min(...pieces.map((p) => p.box.y));
+  // The board is anchored to its own corner when one can be found, and to the
+  // pieces' bounding box when it cannot.
+  const left = Math.min(...pieces.map((p) => p.box.x));
+  const top = Math.min(...pieces.map((p) => p.box.y));
   const origin = boardOrigin(pieces[0], square);
-  if (origin) {
-    left = origin.x;
-    top = origin.y;
-  }
-  const right = left + square * 8;
-  const bottom = top + square * 8;
+  const originX = origin ? origin.x : left;
+  const originY = origin ? origin.y : top;
 
   const squares = emptySquares();
   let placed = 0;
   for (const p of pieces) {
-    const col = Math.round((p.box.x - left) / square);
-    const row = Math.round((p.box.y - top) / square);
+    const col = Math.round((p.box.x - originX) / square);
+    const row = Math.round((p.box.y - originY) / square);
     if (col < 0 || col > 7 || row < 0 || row > 7) continue;
     // rows count down from the top of the screen, files left to right
     const rank = 7 - row;
@@ -689,14 +817,20 @@ function readByGeometry(root: DomDocument, viewport: Vec): LiveBoard | null {
   }
   // the 8x8 window must account for the pieces, or this was page furniture
   if (placed < 3 || placed < pieces.length * 0.6) return null;
-  void right;
-  void bottom;
   return {
     squares,
-    source: `${placed} pieces on a ${Math.round(square)}px grid`,
+    source: `${placed} ${kind} on a ${Math.round(square)}px grid`,
     selector: 'geometric board',
     orientation: 'white',
   };
+}
+
+function readByGeometry(root: DomDocument, viewport: Vec): LiveBoard | null {
+  // If the page does not draw pieces with an image or a piece-ish class there is
+  // nothing to measure, and scanning every node to find that out is the most
+  // expensive thing this file does. One string test replaces it.
+  if (!pageShape(root).pieces) return null;
+  return assembleGrid(findPieceCandidates(root, viewport), 'pieces');
 }
 
 /* ------------------------------------------------------------------ */
@@ -760,6 +894,7 @@ function readEveryWay(root: DomDocument): LiveBoard | null {
   const viewport = candidateViewports(root)[0];
   return (
     attempt(() => readPieceElements(root)) ??
+    attempt(() => readGlyphBoard(root, viewport), 3) ??
     attempt(() => readByGeometry(root, viewport), 3) ??
     attempt(() => readSquareElements(root)) ??
     attempt(() => readTextGrid(root))
@@ -788,26 +923,73 @@ function candidateViewports(root: DomDocument): Vec[] {
  * draws no coordinates, and then this says nothing.
  */
 function orientationHint(root: DomDocument): 'white' | 'black' | null {
+  // Rank numbers down one edge settle it: 8..1 is white at the bottom, 1..8 black.
+  const ranks = labelColumn(root, /^[1-8]$/);
+  if (ranks === '1') return 'black';
+  if (ranks === '8') return 'white';
+
+  // File letters do the same job along the other edge, and a turned board reads
+  // h..a from left to right where an upright one reads a..h.
+  const files = labelColumn(root, /^[a-h]$/, 'x');
+  if (files === 'h') return 'black';
+  if (files === 'a') return 'white';
+  return null;
+}
+
+/**
+ * The first label of a run drawn down (or across) the page.
+ *
+ * Looks only at leaf elements holding a single character, in the set the caller
+ * names, and orders them by position when positions are available. Returns the
+ * first one, which is the top (or left) of the run — or null when the page draws
+ * no such labels at all.
+ */
+function labelColumn(root: DomDocument, test: RegExp, axis: 'y' | 'x' = 'y'): string | null {
   const nodes = root.querySelectorAll('span, div, i, b, small, text, .ranks, .files, coords');
-  const digs: { value: string; y: number; order: number }[] = [];
+  const labels: { value: string; at: number }[] = [];
   for (let i = 0; i < nodes.length; i++) {
     const el = nodes[i];
     const text = (el.textContent ?? '').trim();
-    if (!/^[1-8]$/.test(text)) continue;
-    // only a leaf: a container's text is the whole board
-    if (el.children.length) continue;
+    if (text.length !== 1 || !test.test(text)) continue;
+    if (el.children.length) continue; // a container's text is the whole board
     const rect = rectOf(el);
-    digs.push({ value: text, y: rect ? rect.y : Number.NaN, order: i });
-    if (digs.length > 64) break;
+    labels.push({ value: text, at: rect ? (axis === 'y' ? rect.y : rect.x) : Number.NaN });
+    if (labels.length > 64) break;
   }
-  if (digs.length < 4) return null;
-  if (new Set(digs.map((d) => d.value)).size < 4) return null; // all one digit
-  const positioned = digs.every((d) => Number.isFinite(d.y));
-  const ordered = positioned ? [...digs].sort((a, b) => a.y - b.y) : digs;
-  const top = ordered[0].value;
-  // 1 at the top is a board turned for the player with the black pieces
-  if (top === '1') return 'black';
-  if (top === '8') return 'white';
+  if (labels.length < 4) return null;
+  if (new Set(labels.map((l) => l.value)).size < 4) return null; // all one label
+  const positioned = labels.every((l) => Number.isFinite(l.at));
+  const ordered = positioned ? [...labels].sort((a, b) => a.at - b.at) : labels;
+  return ordered[0].value;
+}
+
+/**
+ * Which side is at the bottom, judged by who is standing on the home ranks.
+ *
+ * Not every board draws coordinates, and a position turned 180 degrees is
+ * usually a legal position too, so neither the labels nor the rules can always
+ * decide. What does survive a turn is where the armies are: a side keeps its
+ * pieces on its own two ranks, so the colour massed at the bottom is the colour
+ * playing from the bottom. Only used when the answer is lopsided enough that a
+ * chance misread is unlikely.
+ */
+function homeRankHint(squares: string[]): 'white' | 'black' | null {
+  let whiteBottom = 0;
+  let blackBottom = 0;
+  let whiteTop = 0;
+  let blackTop = 0;
+  for (let sq = 0; sq < 64; sq++) {
+    const piece = squares[sq];
+    if (!piece) continue;
+    const row = 7 - (sq >> 3); // 0 is the bottom rank of the screen
+    const white = piece === piece.toUpperCase();
+    if (row <= 1) (white ? whiteBottom++ : blackBottom++);
+    else if (row >= 6) (white ? whiteTop++ : blackTop++);
+  }
+  const whiteHome = whiteBottom >= 6 && blackTop >= 6 && whiteBottom > blackTop * 2;
+  const blackHome = blackBottom >= 6 && whiteTop >= 6 && blackBottom > whiteTop * 2;
+  if (whiteHome && !blackHome) return 'white';
+  if (blackHome && !whiteHome) return 'black';
   return null;
 }
 
@@ -847,7 +1029,9 @@ export function readBoardWithOrientation(root: DomDocument): {
   // the position itself is ambiguous. A legal position that mirrors to a
   // different legal one is rare, so this is nearly always decisive on its own.
   const decisive = upOk !== turnedOk;
-  const stated = explicitOrientation(root) ?? (decisive ? null : orientationHint(root));
+  const stated =
+    explicitOrientation(root) ??
+    (decisive ? null : orientationHint(root) ?? homeRankHint(up));
 
   let flipped: boolean;
   if (stated === 'black' && (turnedOk || !upOk)) flipped = true;
