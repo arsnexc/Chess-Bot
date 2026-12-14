@@ -7,7 +7,7 @@ import {
   countPieces,
   diffPositions,
   guessOrientation,
-  readBoardFromDocument,
+  readBoardWithOrientation,
   squaresToFen,
   type DomDocument,
 } from '../live/reader';
@@ -104,6 +104,8 @@ let busy = false;
 let queuedFen = ''; // newest position seen while a search was running
 let requestedFen = ''; // the position the loop wants scored
 let lastFen = ''; // the position last painted
+/** which reader answered, kept so the panel can always say where it read from */
+let readingSource = '';
 let lastResult: SearchResult | null = null;
 
 /* ------------------------------------------------------------------ */
@@ -290,10 +292,11 @@ function paint(result: SearchResult): void {
   panel.setResult(result);
   panel.setThinking(null);
   panel.setStatus(settings.enabled ? 'watching' : 'paused', settings.enabled ? 'ok' : 'warn');
+  const where = readingSource ? ` · ${readingSource}` : '';
   panel.setSource(
     result.gameOver
-      ? `game over · ${result.resultText ?? 'no moves'}`
-      : `depth ${result.depth} · ${Math.round(result.nps / 1000)}k nps`
+      ? `game over · ${result.resultText ?? 'no moves'}${where}`
+      : `depth ${result.depth} · ${Math.round(result.nps / 1000)}k nps${where}`
   );
 }
 
@@ -304,14 +307,19 @@ function paint(result: SearchResult): void {
 function readBoard(): void {
   const ui = ensurePanel();
   if (!ui) return;
-  const found = readBoardFromDocument(document as unknown as DomDocument);
+  // The reader checks both ways up and returns the one that is a real position,
+  // so the panel follows a black-at-the-bottom board without being told.
+  const reading = readBoardWithOrientation(document as unknown as DomDocument);
+  const found = reading.board;
   if (!found) {
     ui.setSource('no board found on this page yet');
     return;
   }
+  readingSource = found.source;
   ui.setSource(`reading ${found.source}`);
 
   const next = found.squares;
+  const seenFlipped = reading.orientation === 'black' || guessOrientation(document as unknown as DomDocument) === 'black';
 
   // first read: seed the tracked game from what is on screen. The DOM rarely
   // says whose turn it is, so start with white and let the panel's turn toggle
@@ -322,7 +330,7 @@ function readBoard(): void {
       ui.setSource('waiting for a clean board read');
       return;
     }
-    flipped = guessOrientation(document as unknown as DomDocument) === 'black';
+    flipped = seenFlipped;
     mapped = true;
     squares = next;
     pending = null;

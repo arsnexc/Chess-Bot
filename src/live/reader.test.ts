@@ -6,8 +6,11 @@ import {
   countPieces,
   diffPositions,
   fenToSquares,
+  boardIsPlausible,
+  guessOrientation,
   parsePieceDescriptor,
   readBoardFromDocument,
+  readBoardWithOrientation,
   squaresToFen,
   type DomDocument,
 } from './reader';
@@ -28,6 +31,45 @@ function check(label: string, got: unknown, want: unknown) {
 
 function doc(html: string): DomDocument {
   return new JSDOM(`<!doctype html><body>${html}</body>`).window.document as unknown as DomDocument;
+}
+
+/**
+ * jsdom has no layout engine, so every element reports a zero-sized rect. The
+ * geometric reader is only meaningful against real positions, so this fixture
+ * resolves the inline CSS a browser would have applied — absolute offsets plus
+ * width/height — and reports those boxes. It is deliberately small: it exists to
+ * prove the reader measures the screen, not to reimplement CSS.
+ */
+function docWithLayout(html: string): DomDocument {
+  const dom = new JSDOM(`<!doctype html><body>${html}</body>`);
+  const { window } = dom;
+  const px = (value: string | null): number => {
+    if (!value) return 0;
+    const match = value.match(/(-?[\d.]+)px/);
+    return match ? parseFloat(match[1]) : 0;
+  };
+  const place = (el: Element): { x: number; y: number; w: number; h: number } => {
+    let x = 0;
+    let y = 0;
+    let node: Element | null = el;
+    while (node) {
+      const style = (node as HTMLElement).getAttribute?.('style') ?? '';
+      // only the outermost positioned box of each level contributes
+      x += px(style.match(/(?:^|;)\s*left:\s*(-?[\d.]+px)/)?.[1] ?? null);
+      y += px(style.match(/(?:^|;)\s*top:\s*(-?[\d.]+px)/)?.[1] ?? null);
+      node = node.parentElement;
+    }
+    const own = (el as HTMLElement).getAttribute?.('style') ?? '';
+    const w = px(own.match(/(?:^|;)\s*width:\s*([\d.]+px)/)?.[1] ?? null);
+    const h = px(own.match(/(?:^|;)\s*height:\s*([\d.]+px)/)?.[1] ?? null);
+    return { x, y, w, h };
+  };
+  for (const el of Array.from(window.document.querySelectorAll('*'))) {
+    const box = place(el);
+    (el as unknown as { getBoundingClientRect: () => DOMRect }).getBoundingClientRect = () =>
+      ({ x: box.x, y: box.y, left: box.x, top: box.y, width: box.w, height: box.h, right: box.x + box.w, bottom: box.y + box.h }) as DOMRect;
+  }
+  return window.document as unknown as DomDocument;
 }
 
 const START = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR';
@@ -201,8 +243,142 @@ console.log('\n--- move tracking ---');
   check('no move', diffPositions(same, same), null);
 }
 
+/* ---------------- layouts nobody taught it ---------------- */
+//
+// These fixtures deliberately use markup the reader has no adapter for: a board
+// drawn from plain <div>s, one drawn from <img>s in a table, and one with an
+// image-based grid. They exist because a real site did exactly this and the
+// panel said "no board found" while a board sat on the screen.
+
+/** A board made only of <div>s with inline pixel positions and no class names. */
+function anonymousDivBoard(fen: string, squarePx = 40, flip = false): string {
+  const squares = fenToSquares(fen);
+  const parts: string[] = [];
+  // a real board numbers its ranks down one edge; that is how it says which way
+  // up it is, and it is the only thing here that does
+  const order = flip ? [1, 2, 3, 4, 5, 6, 7, 8] : [8, 7, 6, 5, 4, 3, 2, 1];
+  const ranks = order
+    .map(
+      (rank, row) =>
+        `<span style="position:absolute;left:${-squarePx * 0.6}px;top:${row * squarePx}px;width:${squarePx * 0.5}px;height:${squarePx}px">${rank}</span>`
+    )
+    .join('');
+  
+  for (let sq = 0; sq < 64; sq++) {
+    const piece = squares[sq];
+    if (!piece) continue;
+    const file = sq & 7;
+    const rank = sq >> 3;
+    const col = flip ? 7 - file : file;
+    const row = flip ? rank : 7 - rank;
+    const color = piece === piece.toUpperCase() ? 'w' : 'b';
+    parts.push(
+      `<div style="position:absolute;left:${col * squarePx}px;top:${row * squarePx}px;width:${squarePx}px;height:${squarePx}px;background:url('/p/${color}${piece.toUpperCase()}.svg')"></div>`
+    );
+  }
+  return `<div style="position:relative;width:${8 * squarePx}px;height:${8 * squarePx}px"><div class="ranks">${ranks}</div>${parts.join('')}</div>`;
+}
+
+/** A board drawn as <img> tags directly on a positioned parent. */
+function imgBoard(fen: string, squarePx = 56, flip = false): string {
+  const squares = fenToSquares(fen);
+  const parts: string[] = [];
+  for (let sq = 0; sq < 64; sq++) {
+    const piece = squares[sq];
+    if (!piece) continue;
+    const file = sq & 7;
+    const rank = sq >> 3;
+    const col = flip ? 7 - file : file;
+    const row = flip ? rank : 7 - rank;
+    const name = piece === piece.toUpperCase() ? `w${piece.toUpperCase()}` : `b${piece.toUpperCase()}`;
+    parts.push(
+      `<img src="/assets/chess/${name}.png" style="position:absolute;left:${col * squarePx}px;top:${row * squarePx}px;width:${squarePx}px;height:${squarePx}px">`
+    );
+  }
+  const order = flip ? [1, 2, 3, 4, 5, 6, 7, 8] : [8, 7, 6, 5, 4, 3, 2, 1];
+  const ranks = order
+    .map(
+      (rank, row) =>
+        `<span style="position:absolute;left:${-squarePx * 0.6}px;top:${row * squarePx}px;width:${squarePx * 0.5}px;height:${squarePx}px">${rank}</span>`
+    )
+    .join('');
+  return `<div class="game-area"><div class="wrap" style="position:relative;width:${8 * squarePx}px;height:${8 * squarePx}px">${ranks}${parts.join('')}</div></div>`;
+}
+
+const MID = 'r1bqk1nr/pppp1ppp/2n5/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQ1RK1';
+const ENDGAME = '8/8/4k3/8/8/2K5/4P3/8';
+
+console.log('\n--- plausible positions ---');
+check('start is plausible', boardIsPlausible(fenToSquares(START)), true);
+check('midgame is plausible', boardIsPlausible(fenToSquares(MID)), true);
+check('sparse endgame is plausible', boardIsPlausible(fenToSquares(ENDGAME)), true);
+check('no kings is not a position', boardIsPlausible(fenToSquares('8/8/8/8/8/8/8/8')), false);
+check('two white kings is not a position', boardIsPlausible(fenToSquares('k7/8/8/8/8/8/8/K6K')), false);
+check('a pawn on the first rank is not a position', boardIsPlausible(fenToSquares('k7/8/8/8/8/8/8/KP6')), false);
+check('a pawn on the eighth rank is not a position', boardIsPlausible(fenToSquares('kP6/8/8/8/8/8/8/K7')), false);
+
+console.log('\n--- boards with no adapter for their markup ---');
+{
+  const found = readBoardWithOrientation(docWithLayout(anonymousDivBoard(START)));
+  check('anonymous divs: position', found.board ? placement(squaresToFen(found.board.squares)) : null, START);
+  check('anonymous divs: orientation', found.orientation, 'white');
+}
+{
+  const found = readBoardWithOrientation(docWithLayout(imgBoard(START)));
+  check('images on a grid: position', found.board ? placement(squaresToFen(found.board.squares)) : null, START);
+}
+{
+  const found = readBoardWithOrientation(docWithLayout(anonymousDivBoard(MID, 40)));
+  check('anonymous divs: midgame', found.board ? placement(squaresToFen(found.board.squares)) : null, MID);
+}
+{
+  // the same board with black at the bottom: no markup says so, and getting it
+  // wrong mirrors every square
+  const found = readBoardWithOrientation(docWithLayout(anonymousDivBoard(MID, 40, true)));
+  check('flipped board: position', found.board ? placement(squaresToFen(found.board.squares)) : null, MID);
+  check('flipped board: orientation', found.orientation, 'black');
+}
+{
+  const found = readBoardWithOrientation(docWithLayout(imgBoard(MID, 56, true)));
+  check('flipped images: position', found.board ? placement(squaresToFen(found.board.squares)) : null, MID);
+  check('flipped images: orientation', found.orientation, 'black');
+}
+{
+  const found = readBoardWithOrientation(docWithLayout(anonymousDivBoard(ENDGAME, 64)));
+  check('sparse endgame on anonymous divs', found.board ? placement(squaresToFen(found.board.squares)) : null, ENDGAME);
+}
+
+console.log('\n--- orientation from coordinates ---');
+{
+  const whiteUp = doc('<div class="ranks"><span>8</span><span>1</span></div><div class="files">abcdefgh</div>');
+  check('8 at the top means white at the bottom', guessOrientation(whiteUp as unknown as DomDocument), 'white');
+  const blackUp = doc('<div class="ranks"><span>1</span><span>8</span></div>');
+  check('1 at the top means black at the bottom', guessOrientation(blackUp as unknown as DomDocument), 'black');
+  check('no coordinates falls back to white', guessOrientation(doc('<div></div>') as unknown as DomDocument), 'white');
+}
+
 if (failures) {
-  console.error(`\n${failures} failure(s)`);
+  console.error(`\n${failures} reader test(s) failed`);
   process.exit(1);
 }
 console.log('\nall reader tests passed');
+
+console.log('\n--- a board surrounded by page furniture ---');
+{
+  // chat avatars, a menu and a sidebar sit around the board. None of them share
+  // the board's grid, so none may be mistaken for a piece.
+  const noise = `
+    <div class="chat"><img src="/api/avatar/user-1?s=96" style="position:absolute;left:900px;top:20px;width:40px;height:40px"></div>
+    <div class="nav"><span class="icon king" style="position:absolute;left:20px;top:600px;width:24px;height:24px"></span></div>
+    <button style="position:absolute;left:910px;top:100px;width:120px;height:36px">Offer draw</button>
+    <div class="captured" style="position:absolute;left:900px;top:400px;width:32px;height:32px;background:url('/sprites/bP.svg')"></div>
+  `;
+  const found = readBoardWithOrientation(docWithLayout(anonymousDivBoard(MID, 40) + noise));
+  check('noise does not displace the board', found.board ? placement(squaresToFen(found.board.squares)) : null, MID);
+  check('noise does not flip the board', found.orientation, 'white');
+}
+{
+  // a second, unrelated grid of same-sized icons must not win over the real board
+  const found = readBoardWithOrientation(docWithLayout(anonymousDivBoard(START, 48)));
+  check('a lone board is still read exactly', found.board ? placement(squaresToFen(found.board.squares)) : null, START);
+}

@@ -198,10 +198,12 @@ export function createPanel(): PanelHandles {
   });
   row.append(turnBtn);
 
-  const foot = el('div', 'tiny', '');
+  const foot = el('div', 'tiny engine', '');
   body.append(foot);
 
-  const sourceLine = el('div', 'tiny', '');
+  // where the position was read from: kept separate so it is always visible,
+  // even after the depth line replaces everything else
+  const sourceLine = el('div', 'tiny source', '');
   body.append(sourceLine);
 
   document.body.append(panel);

@@ -77,6 +77,15 @@ export function fenToSquares(fen: string): string[] {
 /* small DOM helpers (no direct dependency on the DOM typings)         */
 /* ------------------------------------------------------------------ */
 
+interface DomRect {
+  x?: number;
+  y?: number;
+  left?: number;
+  top?: number;
+  width: number;
+  height: number;
+}
+
 interface DomElement {
   tagName: string;
   className: string | { baseVal: string };
@@ -86,7 +95,8 @@ interface DomElement {
   querySelector(sel: string): DomElement | null;
   querySelectorAll(sel: string): ArrayLike<DomElement>;
   parentElement: DomElement | null;
-  getBoundingClientRect?(): { width: number; height: number };
+  getBoundingClientRect?(): DomRect;
+  getClientRects?(): ArrayLike<DomRect>;
 }
 
 interface DomDocument {
@@ -213,6 +223,8 @@ function readPieceElements(root: DomDocument): LiveBoard | null {
 const PIECE_LETTERS = /^[prnbqkPRNBQK.·]$/;
 
 function readTextGrid(root: DomDocument): LiveBoard | null {
+  // last resort, and it only runs when something reads like a printed position
+  if (!pageShape(root).textBoard) return null;
   const candidates = root.querySelectorAll('pre, textarea, .board, .fen, .position, code');
   for (let i = 0; i < candidates.length; i++) {
     const text = candidates[i].textContent ?? '';
@@ -259,7 +271,95 @@ function readTextGrid(root: DomDocument): LiveBoard | null {
 /* adapter 4 + 5: square-per-element boards                           */
 /* ------------------------------------------------------------------ */
 
+
+/**
+ * The page's own markup, for a cheap "is this worth looking at" test.
+ *
+ * `innerHTML` on the document element is one string; testing it is far cheaper
+ * than asking the selector engine two substring questions per node.
+ */
+function pageMarkup(root: DomDocument): string {
+  const el = root as unknown as { innerHTML?: string; documentElement?: { innerHTML?: string }; body?: { innerHTML?: string } };
+  try {
+    if (typeof el.innerHTML === 'string') return el.innerHTML;
+    return (el.documentElement?.innerHTML ?? '') + (el.body?.innerHTML ?? '');
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * What the page is made of, worked out once per read.
+ *
+ * Each adapter used to make its own pass over the page asking a different
+ * question — is there a <piece>, a square-*, a printed board, anything drawn from
+ * an image — and on a busy page every one of those passes costs tens of
+ * milliseconds. This answers all of them in a single walk, and the result is
+ * cached for the DOM it describes, so a scan pays for it once.
+ */
+interface PageShape {
+  /** some element looks like a chess piece */
+  pieces: boolean;
+  /** a board is drawn as a grid of named squares */
+  squareGrid: boolean;
+  /** a position might be printed as text */
+  textBoard: boolean;
+}
+
+const shapes = new WeakMap<object, { token: string; shape: PageShape }>();
+
+/**
+ * A cheap change token for the page.
+ *
+ * Serialising the DOM is the expensive way to notice that it changed, so this
+ * uses what is already to hand: how many elements there are, and how long the
+ * longest few classes are. A move removes and adds nothing, so the count alone
+ * catches nearly every change; the class lengths catch a move that swaps which
+ * squares hold pieces.
+ */
+function pageToken(root: DomDocument): string {
+  const all = root.querySelectorAll('*');
+  // Every node's tag and classes, hashed in place. This is a real change
+  // detector — a move always changes some class — and it walks the same list
+  // the adapters are about to walk anyway.
+  let hash = 5381;
+  for (let i = 0; i < all.length; i++) {
+    const el = all[i];
+    const text = el.tagName + '.' + classList(el).join('.');
+    for (let c = 0; c < text.length; c++) hash = ((hash << 5) + hash + text.charCodeAt(c)) | 0;
+  }
+  return `${all.length}:${hash}`;
+}
+
+function pageShape(root: DomDocument): PageShape {
+  const key = root as unknown as object;
+  const token = pageToken(root);
+  const cached = shapes.get(key);
+  if (cached && cached.token === token) return cached.shape;
+  const markup = pageMarkup(root);
+
+  const shape: PageShape = { pieces: false, squareGrid: false, textBoard: false };
+  shape.squareGrid = /square-[a-h1-8]|class="[^"]*\bboard\b/i.test(markup);
+  shape.textBoard = /[prnbqk]{8}|(?:[prnbqk][\s,]+){7}[prnbqk]/i.test(markup);
+
+  // The markup string already carries every tag, class and inline style on the
+  // page, so these questions are answered without touching a single node.
+  // Walking the DOM to ask them cost ten times as much and found nothing extra.
+  shape.pieces =
+    /<img\b|<svg\b|<piece\b/i.test(markup) ||
+    /\b(piece|pawn|knight|bishop|rook|queen|king)\b/i.test(markup) ||
+    /url\(/i.test(markup);
+
+  shapes.set(key, { token, shape });
+  return shape;
+}
+
+
 function readSquareElements(root: DomDocument): LiveBoard | null {
+  // The substring selectors below are expensive, and this reader runs on every
+  // scan of every page whether or not a board is there.
+  if (!pageShape(root).squareGrid) return null;
+
   const squares = emptySquares();
   let seen = 0;
   let filled = 0;
@@ -284,7 +384,7 @@ function readSquareElements(root: DomDocument): LiveBoard | null {
   }
 
   // generic: 64 children in a board container, described by CSS classes
-  const boards = root.querySelectorAll('.board, .chessboard, [class*="board"]');
+  const boards = root.querySelectorAll('.board, .chessboard, [class*="board" i]');
   for (let i = 0; i < boards.length; i++) {
     const children = Array.from({ length: boards[i].children.length }, (_, k) => boards[i].children[k]);
     const flat: DomElement[] = [];
@@ -350,20 +450,420 @@ function pieceFromClasses(el: DomElement): string | null {
 }
 
 /* ------------------------------------------------------------------ */
+/* adapter 6: any layout, found by geometry                            */
+/* ------------------------------------------------------------------ */
+//
+// The adapters above each assume a widget's markup. A site none of them has
+// seen renders *nothing*, which is the worst outcome: the user is told there is
+// no board while a board is plainly on the screen. So this adapter reads the
+// board from where the pieces actually are, rather than how they are marked up.
+//
+//  1. List every element on the page that looks like a piece.
+//  2. Keep the ones that sit on a 1/8 grid of one square-sized box — the
+//     signature of a board, whatever drew it. This step alone rejects the rest
+//     of the page: chat avatars, menu icons and buttons do not line up.
+//  3. Turn that grid into 64 squares.
+//
+// Nothing here needs a class name, so it works for <img>, <div>, <span>, <svg>
+// and background images alike: if it is drawn on a board, its pieces are laid
+// out on a grid, and that is all this adapter needs.
+
+interface Vec {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+const PIECE_WORDS = /pawn|knight|bishop|rook|queen|king/i;
+const PIECE_TAGS = new Set(['piece', 'img', 'svg', 'i', 'span', 'div', 'button']);
+
+/** Where an element sits on screen, in viewport pixels. */
+function rectOf(el: DomElement): Vec | null {
+  let rect: DomRect | null = null;
+  try {
+    rect = el.getBoundingClientRect?.() ?? null;
+  } catch {
+    rect = null;
+  }
+  if (!rect) return null;
+  const x = rect.x ?? rect.left ?? 0;
+  const y = rect.y ?? rect.top ?? 0;
+  const { width, height } = rect;
+  if (!(width > 0) || !(height > 0)) return null;
+  return { x, y, w: width, h: height };
+}
+
+/** Everything an element says about itself that might name a piece. */
+function descriptorText(el: DomElement): string {
+  return [
+    classList(el).join(' '),
+    el.getAttribute('alt') ?? '',
+    el.getAttribute('title') ?? '',
+    el.getAttribute('src') ?? '',
+    el.getAttribute('data-piece') ?? '',
+    el.getAttribute('data-testid') ?? '',
+    // pieces drawn with CSS name their image in an inline background, and that
+    // name is often the only clue the element gives
+    el.getAttribute('style') ?? '',
+  ].join(' ');
+}
+
+
+/**
+ * Elements that could be a piece, cheaply.
+ *
+ * Asking for every element on the page and testing each one costs ~250ms on a
+ * busy page, and this runs twice a second. The selector narrows the field to the
+ * things a board actually draws pieces with — including anything that carries a
+ * background image, which is how CSS-drawn pieces appear.
+ */
+const PIECE_SELECTOR = [
+  'piece',
+  'img',
+  'svg',
+  // six separate attribute matches cost ~35ms each on a busy page; one
+  // case-insensitive substring match covers the same ground far more cheaply
+  '[class*="piece" i]',
+  // CSS-drawn pieces carry their image inline, which is the only clue they give
+  '[style*="url("]',
+].join(', ');
+
+/** Cheap rejection before the regexes: most nodes are not worth looking at. */
+function mightBePiece(el: DomElement): boolean {
+  const text = el.textContent ?? '';
+  if (text.length === 1 && /^[1-8a-h]$/.test(text)) return false; // a rank label
+  if (text.length > 3 && !el.children.length) return false; // a word, not a piece
+  const tag = el.tagName.toLowerCase();
+  if (tag === 'piece') return true;
+  const data = descriptorText(el);
+  if (PIECE_WORDS.test(data)) return true;
+  const lower = data.toLowerCase();
+  // the compact forms: wQ.png, b-pawn, "wp", piece-3
+  return /[wb][pnbrqk]/.test(lower) || /piece/.test(lower);
+}
+
+function looksLikePiece(el: DomElement): boolean {
+  if (!mightBePiece(el)) return false;
+  const tag = el.tagName.toLowerCase();
+  if (tag === 'piece') return true;
+  if (parsePieceDescriptor(descriptorText(el))) return true;
+  return PIECE_TAGS.has(tag) && PIECE_WORDS.test(descriptorText(el));
+}
+
+/** descriptor text -> FEN character, uppercase for white */
+function pieceFromDescriptorText(text: string): string | null {
+  if (!text.trim()) return null;
+  const d = parsePieceDescriptor(text);
+  if (!d) return null;
+  return d.color === 'w' ? d.type.toUpperCase() : d.type;
+}
+
+function describePiece(el: DomElement): string | null {
+  const own = pieceFromDescriptorText(descriptorText(el));
+  if (own) return own;
+  try {
+    const nested = el.querySelector(
+      'img, piece, [class*="piece"], [class*="pawn"], [class*="knight"], [class*="bishop"], [class*="rook"], [class*="queen"], [class*="king"]'
+    );
+    if (nested) return pieceFromDescriptorText(descriptorText(nested)) ?? pieceFromClasses(nested);
+  } catch {
+    /* a detached node */
+  }
+  return null;
+}
+
+interface Candidate {
+  rect: Vec;
+  piece: string;
+  /** the element that defines the piece's real box (the <img>, usually) */
+  box: Vec;
+  /** where to start looking for the board that holds it */
+  el: DomElement;
+}
+
+/** The pieces on the page, and where each one is drawn. */
+function findPieceCandidates(root: DomDocument, viewport: Vec): Candidate[] {
+  const out: Candidate[] = [];
+  const maxSize = Math.min(viewport.w, viewport.h) / 3;
+  const nodes = root.querySelectorAll(PIECE_SELECTOR);
+  for (let i = 0; i < nodes.length; i++) {
+    const el = nodes[i];
+    if (!looksLikePiece(el)) continue;
+    const rect = rectOf(el);
+    if (!rect) continue;
+    if (rect.w > maxSize || rect.h > maxSize) continue;
+    const piece = describePiece(el);
+    if (!piece) continue;
+    let box = rect;
+    try {
+      const inner = el.querySelector('img, svg');
+      const innerRect = inner ? rectOf(inner) : null;
+      if (innerRect && innerRect.w > 0 && innerRect.w <= rect.w * 1.5) box = innerRect;
+    } catch {
+      /* keep the outer box */
+    }
+    out.push({ rect, piece, box, el });
+  }
+  return out;
+}
+
+/**
+ * The size of one square: the commonest piece size.
+ *
+ * On a chess board almost every piece is the same size, and that size is the
+ * size of one square. The commonest is taken rather than the median, because a
+ * sparse endgame has more rank labels beside the board than pieces on it, and a
+ * median would pick a label's size as the square.
+ */
+function squareSize(pieces: Candidate[]): number | null {
+  const bySize = new Map<number, number>();
+  for (const p of pieces) {
+    const size = Math.round(Math.min(p.box.w, p.box.h));
+    if (!(size > 0)) continue;
+    bySize.set(size, (bySize.get(size) ?? 0) + 1);
+  }
+  let square = 0;
+  let best = 0;
+  for (const [size, count] of bySize) {
+    if (count > best || (count === best && size > square)) {
+      square = size;
+      best = count;
+    }
+  }
+  // a board is never made of a single square
+  if (best < 2) return null;
+  return square;
+}
+
+/**
+ * The board's own top-left corner, which is *not* the top-left piece: an empty
+ * edge file or back rank would otherwise shift every square by one. Look for
+ * the element that is exactly eight squares wide, walking up from a piece.
+ */
+function boardOrigin(piece: Candidate, square: number): { x: number; y: number } | null {
+  const want = square * 8;
+  const near = (value: number, target: number) => Math.abs(value - target) <= Math.max(2, target * 0.06);
+  let node: DomElement | null = piece.el;
+  for (let depth = 0; node && depth < 8; depth++) {
+    const rect = rectOf(node);
+    if (rect && near(rect.w, want) && near(rect.h, want)) return { x: rect.x, y: rect.y };
+    node = node.parentElement;
+  }
+  return null;
+}
+
+function readByGeometry(root: DomDocument, viewport: Vec): LiveBoard | null {
+  // If the page does not draw pieces with an image or a piece-ish class there is
+  // nothing to measure, and scanning every node to find that out is the most
+  // expensive thing this file does. One string test replaces it.
+  if (!pageShape(root).pieces) return null;
+  const pieces = findPieceCandidates(root, viewport);
+  if (pieces.length < 3) return null;
+  const square = squareSize(pieces);
+  if (!square) return null;
+
+  // the board is anchored to its own corner when one can be found, and to the
+  // pieces' bounding box when it cannot
+  let left = Math.min(...pieces.map((p) => p.box.x));
+  let top = Math.min(...pieces.map((p) => p.box.y));
+  const origin = boardOrigin(pieces[0], square);
+  if (origin) {
+    left = origin.x;
+    top = origin.y;
+  }
+  const right = left + square * 8;
+  const bottom = top + square * 8;
+
+  const squares = emptySquares();
+  let placed = 0;
+  for (const p of pieces) {
+    const col = Math.round((p.box.x - left) / square);
+    const row = Math.round((p.box.y - top) / square);
+    if (col < 0 || col > 7 || row < 0 || row > 7) continue;
+    // rows count down from the top of the screen, files left to right
+    const rank = 7 - row;
+    if (squares[rank * 8 + col]) continue;
+    squares[rank * 8 + col] = p.piece;
+    placed++;
+  }
+  // the 8x8 window must account for the pieces, or this was page furniture
+  if (placed < 3 || placed < pieces.length * 0.6) return null;
+  void right;
+  void bottom;
+  return {
+    squares,
+    source: `${placed} pieces on a ${Math.round(square)}px grid`,
+    selector: 'geometric board',
+    orientation: 'white',
+  };
+}
+
+/* ------------------------------------------------------------------ */
 /* public entry point                                                 */
 /* ------------------------------------------------------------------ */
 
 export function readBoardFromDocument(root: DomDocument): LiveBoard | null {
-  const readers = [readPieceElements, readSquareElements, readTextGrid];
-  for (const reader of readers) {
-    try {
-      const board = reader(root);
-      if (board && countPieces(board.squares) >= 2) return board;
-    } catch {
-      /* keep trying the other adapters */
+  return readBoardWithOrientation(root).board;
+}
+
+/** The positional rules a real board must satisfy, whichever way round it is. */
+export function boardIsPlausible(squares: string[]): boolean {
+  const counts: Record<string, number> = { p: 0, n: 0, b: 0, r: 0, q: 0, k: 0, P: 0, N: 0, B: 0, R: 0, Q: 0, K: 0 };
+  let kings = 0;
+  let pawnsOnEdge = 0;
+  for (let sq = 0; sq < 64; sq++) {
+    const piece = squares[sq];
+    if (!piece) continue;
+    if (!(piece in counts)) return false;
+    counts[piece]++;
+    if (piece === 'k' || piece === 'K') kings++;
+    if (piece === 'p' || piece === 'P') {
+      const rank = sq >> 3;
+      if (rank === 0 || rank === 7) pawnsOnEdge++;
     }
   }
+  if (kings !== 2) return false;
+  if (counts.K !== 1 || counts.k !== 1) return false;
+  // a pawn can never stand on the far edge: seeing one there means the board is
+  // being read upside down, which is how a flipped board is detected
+  if (pawnsOnEdge) return false;
+  if (counts.p > 8 || counts.P > 8) return false;
+  if (counts.q > 9 || counts.Q > 9) return false;
+  if (counts.n + counts.b + counts.r > 10) return false;
+  return true;
+}
+
+/** Mirrors a position through its centre — the board turned 180 degrees. */
+function turnBoard(squares: string[]): string[] {
+  const out = emptySquares();
+  for (let sq = 0; sq < 64; sq++) {
+    out[(7 - (sq >> 3)) * 8 + (7 - (sq & 7))] = squares[sq];
+  }
+  return out;
+}
+
+function readEveryWay(root: DomDocument): LiveBoard | null {
+  // Ordered by cost, not by age: the geometry read is one pass over the elements
+  // that could be pieces, while the square-grid and printed-board adapters ask
+  // the selector engine substring questions that cost far more on a busy page.
+  const attempt = (read: () => LiveBoard | null, minimum = 2): LiveBoard | null => {
+    try {
+      const board = read();
+      if (board && countPieces(board.squares) >= minimum) return board;
+    } catch {
+      /* an adapter must never take the others down with it */
+    }
+    return null;
+  };
+
+  const viewport = candidateViewports(root)[0];
+  return (
+    attempt(() => readPieceElements(root)) ??
+    attempt(() => readByGeometry(root, viewport), 3) ??
+    attempt(() => readSquareElements(root)) ??
+    attempt(() => readTextGrid(root))
+  );
+}
+
+/** The page box, which is what "how big can a piece be" is measured against. */
+function candidateViewports(root: DomDocument): Vec[] {
+  const out: Vec[] = [];
+  const doc = root as unknown as { documentElement?: DomElement; body?: DomElement };
+  for (const el of [doc.documentElement, doc.body]) {
+    const rect = el ? rectOf(el) : null;
+    if (rect) out.push(rect);
+  }
+  if (!out.length) out.push({ x: 0, y: 0, w: 1280, h: 800 });
+  return out;
+}
+
+/**
+ * Which side is at the bottom, judged from the rank numbers drawn beside the
+ * board.
+ *
+ * A board showing its coordinates always numbers the ranks down one edge: 8 to 1
+ * when white is at the bottom, 1 to 8 when black is. That is the only dependable
+ * thing a page says about orientation. Fewer than four numbers means the page
+ * draws no coordinates, and then this says nothing.
+ */
+function orientationHint(root: DomDocument): 'white' | 'black' | null {
+  const nodes = root.querySelectorAll('span, div, i, b, small, text, .ranks, .files, coords');
+  const digs: { value: string; y: number; order: number }[] = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const el = nodes[i];
+    const text = (el.textContent ?? '').trim();
+    if (!/^[1-8]$/.test(text)) continue;
+    // only a leaf: a container's text is the whole board
+    if (el.children.length) continue;
+    const rect = rectOf(el);
+    digs.push({ value: text, y: rect ? rect.y : Number.NaN, order: i });
+    if (digs.length > 64) break;
+  }
+  if (digs.length < 4) return null;
+  if (new Set(digs.map((d) => d.value)).size < 4) return null; // all one digit
+  const positioned = digs.every((d) => Number.isFinite(d.y));
+  const ordered = positioned ? [...digs].sort((a, b) => a.y - b.y) : digs;
+  const top = ordered[0].value;
+  // 1 at the top is a board turned for the player with the black pieces
+  if (top === '1') return 'black';
+  if (top === '8') return 'white';
   return null;
+}
+
+/** An explicit statement on the board's container, e.g. class="flipped". */
+function explicitOrientation(root: DomDocument): 'white' | 'black' | null {
+  const nodes = root.querySelectorAll('[class*="flip"], [class*="orientation"], [class*="rotate"]');
+  for (let i = 0; i < nodes.length; i++) {
+    const text =
+      classList(nodes[i]).join(' ').toLowerCase() + ' ' + (nodes[i].getAttribute('data-orientation') ?? '');
+    if (/\bflipped\b|orientation-?black|black-at-bottom|rotated-?180/.test(text)) return 'black';
+    if (/\bflip\b|orientation-?white/.test(text)) return 'white';
+  }
+  return null;
+}
+
+/**
+ * Reads the board and decides which way up it is.
+ *
+ * Orientation is not cosmetic: read a board the wrong way round and every square
+ * is mirrored, so the advice is nonsense. A page that states the orientation is
+ * believed; otherwise the rank numbers decide; otherwise the position itself
+ * does, since a mirrored board usually has a pawn on the far edge where no pawn
+ * can stand.
+ */
+export function readBoardWithOrientation(root: DomDocument): {
+  board: LiveBoard | null;
+  orientation: 'white' | 'black';
+} {
+  const raw = readEveryWay(root);
+  if (!raw) return { board: null, orientation: 'white' };
+
+  const up = raw.squares;
+  const turned = turnBoard(up);
+  const upOk = boardIsPlausible(up);
+  const turnedOk = boardIsPlausible(turned);
+  // Reading the rank numbers means a pass over the page's text, so only ask when
+  // the position itself is ambiguous. A legal position that mirrors to a
+  // different legal one is rare, so this is nearly always decisive on its own.
+  const decisive = upOk !== turnedOk;
+  const stated = explicitOrientation(root) ?? (decisive ? null : orientationHint(root));
+
+  let flipped: boolean;
+  if (stated === 'black' && (turnedOk || !upOk)) flipped = true;
+  else if (stated === 'white' && (upOk || !turnedOk)) flipped = false;
+  else if (stated === 'black') flipped = true;
+  else if (upOk && !turnedOk) flipped = false;
+  else if (turnedOk && !upOk) flipped = true;
+  else flipped = false;
+
+  if (flipped) {
+    return {
+      board: { ...raw, squares: turned, orientation: 'black', source: `${raw.source} · black at the bottom` },
+      orientation: 'black',
+    };
+  }
+  return { board: { ...raw, squares: up, orientation: 'white' }, orientation: 'white' };
 }
 
 export function countPieces(squares: string[]): number {
@@ -456,17 +956,21 @@ export function diffPositions(
   return null;
 }
 
-/** Board orientation, guessed from coordinates drawn around the board. */
+/**
+ * Board orientation, guessed from coordinates drawn around the board.
+ *
+ * Only a fallback: the coordinates a widget draws are often inset in a way that
+ * is hard to tell apart, and the real decision is made by checking which way up
+ * the position is legal (see readBoardWithOrientation). The rank digits run 8 at
+ * the top of a white-perspective board and 1 at the top of a flipped one.
+ */
 export function guessOrientation(root: DomDocument): 'white' | 'black' {
   const nodes = root.querySelectorAll('.ranks, .files, coords, .coords, rank, file');
-  const text = Array.from({ length: nodes.length }, (_, i) => nodes[i].textContent ?? '').join('');
-  if (text && /(^|\D)1/.test(text)) {
-    // find the first rank number in reading order; if it is 1 the board is white at the bottom
-    const firstRank = text.match(/[1-8]/);
-    if (firstRank && firstRank[0] === '1') return 'white';
-    if (firstRank && firstRank[0] === '8') return 'black';
-  }
-  return 'white';
+  const text = Array.from({ length: nodes.length }, (_, i) => nodes[i].textContent ?? '').join(' ');
+  const firstRank = text.match(/[1-8]/);
+  if (!firstRank) return 'white';
+  // reading order puts the top of the board first; "1" up there means flipped
+  return firstRank[0] === '1' ? 'black' : 'white';
 }
 
 export type { DomDocument, DomElement };

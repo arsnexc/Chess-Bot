@@ -9,7 +9,7 @@ import { createContext, runInContext, Script } from 'node:vm';
 import { Worker as NodeWorker } from 'node:worker_threads';
 import { JSDOM } from 'jsdom';
 import { Chess } from 'chess.js';
-import { diffPositions, readBoardFromDocument } from '../live/reader';
+import { diffPositions, fenToSquares, readBoardFromDocument } from '../live/reader';
 
 const EXT = 'dist/extension';
 
@@ -259,7 +259,37 @@ let runtimeStarted = false;
  * surface that script touches. The extension runtime is shared, so this models
  * one tab in an existing browser session.
  */
-async function makePage(startFen: string): Promise<Page> {
+/**
+ * jsdom has no layout engine: every element reports a zero-sized rect, which is
+ * why a fixture has to describe positions itself. This resolves inline
+ * absolute offsets and sizes the way a browser would for a positioned board.
+ */
+function stubLayout(window: JSDOM['window']): void {
+  const px = (value: string | null): number => {
+    if (!value) return 0;
+    const match = value.match(/(-?[\d.]+)px/);
+    return match ? parseFloat(match[1]) : 0;
+  };
+  for (const el of Array.from(window.document.querySelectorAll('*'))) {
+    let x = 0;
+    let y = 0;
+    let node: Element | null = el;
+    while (node) {
+      const style = (node as HTMLElement).getAttribute?.('style') ?? '';
+      x += px(style.match(/(?:^|;)\s*left:\s*(-?[\d.]+px)/)?.[1] ?? null);
+      y += px(style.match(/(?:^|;)\s*top:\s*(-?[\d.]+px)/)?.[1] ?? null);
+      node = node.parentElement;
+    }
+    const own = (el as HTMLElement).getAttribute?.('style') ?? '';
+    const w = px(own.match(/(?:^|;)\s*width:\s*([\d.]+px)/)?.[1] ?? null);
+    const h = px(own.match(/(?:^|;)\s*height:\s*([\d.]+px)/)?.[1] ?? null);
+    (el as unknown as { getBoundingClientRect: () => unknown }).getBoundingClientRect = () => ({
+      x, y, left: x, top: y, width: w, height: h, right: x + w, bottom: y + h,
+    });
+  }
+}
+
+async function makePage(startFen: string, markup?: string, withLayout = false): Promise<Page> {
   if (!runtimeStarted) {
     runtimeStarted = true;
     startRuntime();
@@ -270,12 +300,14 @@ async function makePage(startFen: string): Promise<Page> {
   // what makes the warm-up expensive once instead of on every navigation.
   pageListeners.length = 0;
 
-  const dom = new JSDOM(`<!doctype html><body><div id="board">${boardHtml(startFen)}</div></body>`, {
+  const body = markup ?? `<div id="board">${boardHtml(startFen)}</div>`;
+  const dom = new JSDOM(`<!doctype html><body>${body}</body>`, {
     url: 'https://donutsurge.com/games/chess?table=test',
     runScripts: 'outside-only',
     pretendToBeVisual: true,
   });
   const { window } = dom;
+  if (withLayout) stubLayout(window);
 
   // these checks are about reading the board and tracking the game, so keep the
   // search shallow and short: a full-strength search would make the suite depend
@@ -506,6 +538,58 @@ await section('loads on a game page', async () => {
   const alternatives = page.window.document.querySelectorAll('#cc-coach .alt').length;
   expect('runner-up lines shown', alternatives >= 1, `${alternatives} alternatives`);
   expect('side to move is visible', /White|Black/.test(page.text('#cc-turn')));
+});
+
+await section('a board it has never seen', async () => {
+  // This is the reported failure: a real site drew its board from plain divs
+  // with inline positions, black at the bottom, and the panel said "no board
+  // found on this page yet" while the board sat in front of the user.
+  const mid = 'r1bqk1nr/pppp1ppp/2n5/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQ1RK1';
+  const sq = 48;
+  const squares = fenToSquares(mid);
+  let pieces = '';
+  for (let i = 0; i < 64; i++) {
+    const piece = squares[i];
+    if (!piece) continue;
+    // black at the bottom: both axes are turned
+    const col = 7 - (i & 7);
+    const row = i >> 3;
+    const colour = piece === piece.toUpperCase() ? 'w' : 'b';
+    pieces += `<div style="position:absolute;left:${col * sq}px;top:${row * sq}px;width:${sq}px;height:${sq}px;background:url('/sprites/${colour}${piece.toUpperCase()}.svg')"></div>`;
+  }
+  // the rank numbers a real board draws, 1 at the top because black is at home
+  const ranks = [1, 2, 3, 4, 5, 6, 7, 8]
+    .map(
+      (r, row) =>
+        `<span style="position:absolute;left:${sq * 8 + 4}px;top:${row * sq}px;width:${sq * 0.4}px;height:${sq}px">${r}</span>`
+    )
+    .join('');
+  const markup = `<div class="table-9f2"><div style="position:relative;width:${sq * 8}px;height:${sq * 8}px">${pieces}${ranks}</div></div>`;
+
+  const page = await makePage(mid, markup, true);
+  const readingSource = page.text('#cc-coach .tiny.source');
+  const ready = await eventually(() => page.text('#cc-coach .best .san') !== '—' && page.text('#cc-coach .best .san') !== '', 30000);
+  const best = page.text('#cc-coach .best .san');
+  expect('an unknown board is read and answered', ready, best);
+  // the panel reports which reader answered; the depth line replaces it once a
+  // search finishes, so this is checked against the first thing it said
+  expect('it found the board by its geometry', /pieces on a \d+px grid/.test(readingSource), readingSource.slice(0, 120));
+  // Black is at the bottom of that board, so the side to move (White) is at the
+  // top: reading it the wrong way up would mirror the position instead.
+  expect('it knows the board is turned', page.fen().startsWith('r1bqk1nr/pppp1ppp/2n5/2b1p3'), page.fen().split(' ')[0]);
+  // the mini board must be drawn the same way up as the page's, or the advice
+  // points at the wrong squares; a1 is bottom-left only when white is at home
+  const a1 = page.window.document.querySelector('#cc-coach .mini .pc');
+  const a1Style = (a1 as HTMLElement | null)?.style.cssText ?? '';
+  const a1Left = parseFloat(a1Style.match(/left:\s*([\d.]+)%/)?.[1] ?? '-1');
+  const a1Top = parseFloat(a1Style.match(/top:\s*([\d.]+)%/)?.[1] ?? '-1');
+  expect('the mini board is drawn black at the bottom', a1Left > 70 && a1Top < 30, `a1 at ${a1Left}%,${a1Top}%`);
+  // the mini board's 64 piece nodes always exist; what matters is that the ones
+  // for occupied squares actually show a piece
+  const shown = Array.from(page.window.document.querySelectorAll('#cc-coach .mini .pc')).filter(
+    (node) => (node.textContent ?? '').trim() !== ''
+  ).length;
+  expect('the mini board is drawn', shown === 32, `${shown} pieces drawn`);
 });
 
 await section('follows a real game, including castling', async () => {
