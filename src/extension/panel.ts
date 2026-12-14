@@ -93,6 +93,13 @@ const GLYPH: Record<string, string> = {
 const ARROW_COLOURS = ['#22c55e', '#3b82f6', '#f59e0b'];
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
+/** Lets the content script show a message on the source line without a redraw. */
+let diagnoseFlash: ((message: string) => void) | null = null;
+
+export function flashSource(message: string): void {
+  diagnoseFlash?.(message);
+}
+
 function squareXY(square: number, flip: boolean): { x: number; y: number } {
   const file = square & 7;
   const rank = square >> 3;
@@ -204,7 +211,24 @@ export function createPanel(): PanelHandles {
   // where the position was read from: kept separate so it is always visible,
   // even after the depth line replaces everything else
   const sourceLine = el('div', 'tiny source', '');
+  sourceLine.title = 'Click to copy a report of what the reader sees on this page';
+  sourceLine.style.cursor = 'pointer';
+  sourceLine.addEventListener('click', () => {
+    window.dispatchEvent(new CustomEvent('chesscoach:diagnose', { detail: {} }));
+  });
   body.append(sourceLine);
+
+  /** Briefly shows a message on the source line, then puts the real one back. */
+  let flashTimer = 0;
+  const flashSource = (message: string) => {
+    const original = sourceLine.textContent ?? '';
+    sourceLine.textContent = message;
+    window.clearTimeout(flashTimer);
+    flashTimer = window.setTimeout(() => {
+      sourceLine.textContent = original;
+    }, 4000);
+  };
+  diagnoseFlash = flashSource;
 
   document.body.append(panel);
 

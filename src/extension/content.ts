@@ -12,7 +12,7 @@ import {
   type DomDocument,
 } from '../live/reader';
 import type { EngineInfo, SearchResult } from '../sf/uci';
-import { createPanel, setMoves, type PanelHandles } from './panel';
+import { createPanel, flashSource, setMoves, type PanelHandles } from './panel';
 
 /** A message from the offscreen engine host (see src/extension/offscreen.ts). */
 type EngineReply =
@@ -513,6 +513,75 @@ window.addEventListener('chesscoach:scan' as string, () => {
   } catch (error) {
     console.error('[chess coach] read failed', error);
   }
+});
+
+/**
+ * Dumps what is actually on the page, for a human to read.
+ *
+ * Guessing at a site's markup has failed repeatedly, so this stops guessing: it
+ * reports what the reader can see, why it rejected it, and what the candidate
+ * elements on the page actually are. Copied from the panel by clicking the
+ * source line, so the report reaches the person who can act on it.
+ */
+function diagnose(): string {
+  const out: string[] = [];
+  const doc = document;
+  const all = doc.querySelectorAll('*');
+  out.push(`url: ${location.href}`);
+  out.push(`frames: ${window.top === window ? 'top' : 'child'}`);
+  out.push(`nodes: ${all.length}`);
+
+  // what the reader made of it
+  let read: string;
+  try {
+    const result = readBoardWithOrientation(doc);
+    read = result.board ? `READ ${result.board.source} (${result.orientation})` : 'NOT READ';
+  } catch (error) {
+    read = `THREW ${(error as Error).message}`;
+  }
+  out.push(`reader: ${read}`);
+
+  // Text-drawn boards: what glyphs exist, and how big the boxes holding them are
+  const glyphCount = (doc.documentElement?.textContent ?? '').match(/[\u2654-\u265F]/g);
+  out.push(`glyphs: ${glyphCount ? glyphCount.length : 0}`);
+
+  // The most promising elements: those big enough to be squares, holding little
+  // text, and repeated at a similar size. Printed with their real names.
+  const candidates: string[] = [];
+  for (let i = 0; i < all.length && candidates.length < 14; i++) {
+    const el = all[i] as Element;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 24 || rect.height < 24) continue;
+    if (rect.width > 120 || rect.height > 120) continue;
+    if (rect.width / rect.height > 1.6 || rect.height / rect.width > 1.6) continue;
+    const text = (el.textContent ?? '').trim();
+    if (text.length > 2) continue;
+    const glyph = /[\u2654-\u265F]/.test(text) ? (text.match(/[\u2654-\u265F]/) ?? [''])[0] : '';
+    candidates.push(
+      `${el.tagName.toLowerCase()}.${(el.className || '').toString().slice(0, 40) || '-'}` +
+        ` ${Math.round(rect.width)}x${Math.round(rect.height)}` +
+        ` at ${Math.round(rect.x)},${Math.round(rect.y)}` +
+        (glyph ? ` glyph=U+${glyph.codePointAt(0)!.toString(16).toUpperCase()}` : '')
+    );
+  }
+  out.push(`candidates(${candidates.length}):`);
+  out.push(...candidates.map((c) => `  ${c}`));
+
+  // whether any stylesheet loads a chess font, another way of drawing glyphs
+  const fonts = Array.from(doc.styleSheets).length;
+  out.push(`stylesheets: ${fonts}`);
+
+  return out.join('\n');
+}
+
+// Clicking the source line copies a report of what the reader can actually see
+// on this page. It is how a page the reader does not understand gets fixed.
+window.addEventListener('chesscoach:diagnose' as string, () => {
+  const report = diagnose();
+  void navigator.clipboard.writeText(report).then(
+    () => flashSource('copied — paste it to me'),
+    () => console.warn('[chess coach] diagnose:\n' + report)
+  );
 });
 
 window.addEventListener('chesscoach:rescan' as string, () => {
